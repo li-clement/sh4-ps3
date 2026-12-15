@@ -1,0 +1,70 @@
+# PS3 (PSL1GHT) Makefile for Silent Hill 4: The Room
+export PS3DEV  ?= $(HOME)/ps3dev
+export PSL1GHT ?= $(PS3DEV)
+
+CC      := $(PS3DEV)/ppu/bin/ppu-gcc
+AS      := $(PS3DEV)/ppu/bin/ppu-as
+CGCOMP  := $(PS3DEV)/bin/cgcomp
+BIN2S   := $(PS3DEV)/bin/bin2s
+SPRX     := $(PS3DEV)/bin/sprxlinker
+MAKESELF := $(PS3DEV)/bin/make_self
+
+BUILD   := build_ps3
+TARGET  := sh4-ps3
+
+INCS    := -Isrc/recomp/gen -I$(PS3DEV)/ppu/include -I$(PS3DEV)/portlibs/ppu/include
+CFLAGS  := -mcpu=cell -D__PS3__ -O2 -fwrapv -fno-strict-aliasing -Wno-nonnull $(INCS)
+GEN_CFLAGS := -mcpu=cell -D__PS3__ -O1 -fwrapv -fno-strict-aliasing -w $(INCS)
+
+LDFLAGS := -L$(PS3DEV)/ppu/lib -L$(PS3DEV)/portlibs/ppu/lib
+LIBS    := -lrsx -lgcm_sys -laudio -lio -lsysutil -lrt -llv2 -lsysmodule -lpthread -lm
+
+GEN_SRCS := $(wildcard src/recomp/gen/*.c)
+RT_SRCS  := src/runtime/rt_core.c src/runtime/host_ps3.c \
+            $(wildcard src/win32/*.c) src/d3d8/d3d8_ps3.c src/game/sh4.c
+
+GEN_OBJS := $(patsubst src/recomp/gen/%.c,$(BUILD)/gen_%.o,$(GEN_SRCS))
+RT_OBJS  := $(patsubst %.c,$(BUILD)/%.o,$(notdir $(RT_SRCS)))
+SHD_OBJS := $(BUILD)/sh4_vp_vpo.o $(BUILD)/sh4_fp_fpo.o
+
+vpath %.c src/runtime src/win32 src/d3d8 src/game
+
+.PHONY: all clean
+all: $(TARGET).self
+
+$(BUILD):
+	@mkdir -p $(BUILD)
+
+$(BUILD)/gen_%.o: src/recomp/gen/%.c | $(BUILD)
+	$(CC) $(GEN_CFLAGS) -c $< -o $@
+
+$(BUILD)/%.o: %.c | $(BUILD)
+	$(CC) $(CFLAGS) -Wall -c $< -o $@
+
+$(BUILD)/sh4_vp.vpo: shaders/sh4_vp.vpa | $(BUILD)
+	$(CGCOMP) -v -a $< $@
+
+$(BUILD)/sh4_fp.fpo: shaders/sh4_fp.fpa | $(BUILD)
+	$(CGCOMP) -f -a $< $@
+
+$(BUILD)/%_vpo.s: $(BUILD)/%.vpo
+	$(BIN2S) -a 32 $< > $@
+
+$(BUILD)/%_fpo.s: $(BUILD)/%.fpo
+	$(BIN2S) -a 32 $< > $@
+
+$(BUILD)/%_vpo.o: $(BUILD)/%_vpo.s
+	$(AS) $< -o $@
+
+$(BUILD)/%_fpo.o: $(BUILD)/%_fpo.s
+	$(AS) $< -o $@
+
+$(TARGET).elf: $(RT_OBJS) $(SHD_OBJS) $(GEN_OBJS)
+	$(CC) -mcpu=cell $(LDFLAGS) -o $@ $^ $(LIBS)
+	$(SPRX) $@
+
+$(TARGET).self: $(TARGET).elf
+	$(MAKESELF) $< $@
+
+clean:
+	rm -rf $(BUILD) $(TARGET).elf $(TARGET).self

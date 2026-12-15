@@ -1,0 +1,26 @@
+# Game files and everything derived from them stay out of the repository.
+/game/
+/sd/
+/build/
+/build_ps3/
+/src/recomp/gen/
+/.venv/
+__pycache__/
+*.pyc
+/icon.jpg
+
+# Extracted GOG install (game data, executables, DLLs) and its source archive dir.
+/gog_extracted/
+/Silent_Hill_4_The_Room_1.0_gog_v5_*/
+*.sh4
+*.pac
+
+# Build outputs.
+*.elf
+*.self
+*.o
+*.sprx
+*.fpo
+*.vpo
+
+.DS_Store

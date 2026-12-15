@@ -1,0 +1,14 @@
+!!VP2.0
+# c[0..3]: 4x4 MVP 矩阵（行主序）
+# v[0]: 位置 (xyzw), v[3]: 漫反射颜色 (rgba), v[8]: 纹理坐标0
+# 注意：cgcomp 汇编器会忽略 o[HPOS].x 这类输出寄存器写掩码（四条 DP4 全部写满 xyzw，
+# 结果位置恒等于 c[3]·v，所有图元退化不可见），因此先写临时寄存器 R0 再整体 MOV 到 o[HPOS]。
+DP4 R0.x, c[0], v[0];
+DP4 R0.y, c[1], v[0];
+DP4 R0.z, c[2], v[0];
+DP4 R0.w, c[3], v[0];
+MOV o[HPOS], R0;
+MOV o[COL0], v[3];
+MOV o[TEX0], v[8];
+MOV o[TEX1], v[9];
+END
