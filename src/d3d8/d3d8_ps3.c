@@ -45,7 +45,9 @@ typedef struct Ps3Res {
     struct Ps3Res *parent;
     int level, face;
     uint32_t mem, size, pitch;  /* 访客影子内存 */
+    int mem_shared;
     int dirty;
+    uint32_t pal_gen;
     int is_depth, is_rt;
     void *vram;                 /* RSX GDDR3 显存指针 */
     u32 vram_off;
@@ -68,6 +70,7 @@ typedef struct {
     uint32_t bb_w, bb_h;
     uint32_t palette[256][256];
     uint32_t cur_palette;
+    uint32_t pal_gen;
 } Ps3Dev;
 
 static Ps3Dev *dev;
@@ -259,13 +262,18 @@ static void rsx_bind_targets(void) {
     rsxSetViewportClip(gcm_ctx, 0, c_w, c_h);
 }
 
-static void *rsx_scratch_alloc(u32 bytes, u32 *out_off) {
+static void rsx_scratch_reserve(u32 bytes) {
     bytes = (bytes + 15u) & ~15u;
     if (scratch_pos + bytes > RSX_SCRATCH_SIZE) {
         static u32 s_finish_ref = 0x1000;
         rsxFinish(gcm_ctx, s_finish_ref++);
         scratch_pos = 0;
     }
+}
+
+static void *rsx_scratch_alloc(u32 bytes, u32 *out_off) {
+    bytes = (bytes + 15u) & ~15u;
+    rsx_scratch_reserve(bytes);
     void *p = scratch_ptr + scratch_pos;
     *out_off = scratch_off + scratch_pos;
     scratch_pos += bytes;
@@ -333,33 +341,33 @@ static Ps3Res *new_res(int kind, uint32_t vtable) {
     return r;
 }
 
-static void res_addref(uint32_t obj) { Ps3Res *r = res_of(obj); if (r) r->refs++; }
-static void res_release(uint32_t obj) {
-    Ps3Res *r = res_of(obj);
-    if (!r || --r->refs > 0) return;
-    if (r->kind == RES_SURFACE && r->parent) {
-        r->parent->surf[r->face][r->level] = 0;
-        res_release(r->parent->obj);
-    } else {
-        for (int f = 0; f < 6; f++)
-            for (int l = 0; l < 14; l++)
-                if (r->surf[f][l]) {
-                    Ps3Res *s = res_of(r->surf[f][l]);
-                    if (s) { s->parent = NULL; res_release(s->obj); }
-                }
-        if (r->mem && r->mem < 0x20000000u) gfree(r->mem);
-        if (r->vram) rsxFree(r->vram);
-    }
-    for (int i = 0; i < 8; i++)
-        if (video_texs[i] == r) video_texs[i] = NULL;
-    res_table[MEM32(r->obj + 4)] = NULL;
-    gfree(r->obj);
-    free(r);
-}
-
 extern void ps3_map_extra_segs(uint32_t seg_lo, uint32_t mb, uint8_t *base);
 static uint8_t *surf_vram_pool;
-static u32 surf_vram_used, surf_vram_size;
+static u32 surf_vram_size;
+typedef struct { u32 off, size; int used; } VramBlk;
+static VramBlk vram_blks[64];
+static int vram_n_blks;
+
+static void vram_guest_free(uint32_t va) {
+    if (!surf_vram_pool || va < 0x20000000u) return;
+    u32 off = va - 0x20000000u;
+    for (int i = 0; i < vram_n_blks; i++) {
+        if (vram_blks[i].used && vram_blks[i].off == off) {
+            vram_blks[i].used = 0;
+            if (i + 1 < vram_n_blks && !vram_blks[i + 1].used) {
+                vram_blks[i].size += vram_blks[i + 1].size;
+                memmove(&vram_blks[i + 1], &vram_blks[i + 2], (size_t)(vram_n_blks - i - 2) * sizeof(VramBlk));
+                vram_n_blks--;
+            }
+            if (i > 0 && !vram_blks[i - 1].used) {
+                vram_blks[i - 1].size += vram_blks[i].size;
+                memmove(&vram_blks[i], &vram_blks[i + 1], (size_t)(vram_n_blks - i - 1) * sizeof(VramBlk));
+                vram_n_blks--;
+            }
+            return;
+        }
+    }
+}
 
 static uint32_t vram_guest_alloc(uint32_t size) {
     if (!surf_vram_pool) {
@@ -370,17 +378,65 @@ static uint32_t vram_guest_alloc(uint32_t size) {
         }
         if (surf_vram_pool) {
             ps3_map_extra_segs(0x200u, surf_vram_size >> 20, surf_vram_pool);
+            vram_blks[0] = (VramBlk){0, surf_vram_size, 0};
+            vram_n_blks = 1;
             rt_log("RSX surface pool: %u MB mapped at 0x20000000", surf_vram_size >> 20);
         }
     }
     uint32_t need = (size + 4095u) & ~4095u;
-    if (surf_vram_pool && surf_vram_used + need <= surf_vram_size) {
-        uint32_t va = 0x20000000u + surf_vram_used;
-        memset(surf_vram_pool + surf_vram_used, 0, need);
-        surf_vram_used += need;
-        return va;
+    if (surf_vram_pool) {
+        for (int i = 0; i < vram_n_blks; i++) {
+            if (!vram_blks[i].used && vram_blks[i].size >= need) {
+                u32 off = vram_blks[i].off;
+                if (vram_blks[i].size > need && vram_n_blks < 64) {
+                    memmove(&vram_blks[i + 2], &vram_blks[i + 1], (size_t)(vram_n_blks - i - 1) * sizeof(VramBlk));
+                    vram_blks[i + 1] = (VramBlk){off + need, vram_blks[i].size - need, 0};
+                    vram_blks[i].size = need;
+                    vram_n_blks++;
+                }
+                vram_blks[i].used = 1;
+                memset(surf_vram_pool + off, 0, need);
+                return 0x20000000u + off;
+            }
+        }
     }
     return galloc(size);
+}
+
+static void free_res(Ps3Res *r) {
+    if (!r) return;
+    for (int f = 0; f < 6; f++)
+        for (int l = 0; l < 14; l++)
+            if (r->surf[f][l]) {
+                Ps3Res *s = res_of(r->surf[f][l]);
+                r->surf[f][l] = 0;
+                if (s) free_res(s);
+            }
+    if (r->mem && !r->mem_shared) {
+        if (r->mem >= 0x20000000u) vram_guest_free(r->mem);
+        else gfree(r->mem);
+    }
+    if (r->vram && !r->parent) rsxFree(r->vram);
+    for (int i = 0; i < 8; i++)
+        if (video_texs[i] == r) video_texs[i] = NULL;
+    res_table[MEM32(r->obj + 4)] = NULL;
+    gfree(r->obj);
+    free(r);
+}
+
+static void res_addref(uint32_t obj) {
+    Ps3Res *r = res_of(obj);
+    if (!r) return;
+    if (r->parent) r = r->parent;
+    r->refs++;
+}
+
+static void res_release(uint32_t obj) {
+    Ps3Res *r = res_of(obj);
+    if (!r) return;
+    if (r->parent) r = r->parent;
+    if (--r->refs > 0) return;
+    free_res(r);
 }
 
 static uint32_t res_surface(uint32_t w, uint32_t h, uint32_t fmt, int is_rt, int is_depth) {
@@ -396,7 +452,12 @@ static uint32_t res_surface(uint32_t w, uint32_t h, uint32_t fmt, int is_rt, int
 }
 
 static uint32_t res_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool, int cube) {
-    if (!levels) levels = 1;
+    if (!levels) {
+        uint32_t max = 1;
+        while ((w >> max) || (h >> max)) max++;
+        levels = max;
+    }
+    if (levels > 14) levels = 14;
     Ps3Res *r = new_res(cube ? RES_CUBE : RES_TEXTURE, cube ? vt_cube : vt_tex);
     r->w = w; r->h = h; r->levels = levels; r->usage = usage; r->fmt = fmt; r->pool = pool;
     if (!(usage & 3)) {
@@ -452,8 +513,10 @@ static void build_morton_luts(u32 w, u32 h, u32 *xlut, u32 *ylut) {
 }
 
 static void tex_upload_if_dirty(Ps3Res *t) {
-    if (!t || !t->dirty || !t->mem) return;
+    if (!t || !t->mem) return;
+    if (!t->dirty && !(t->fmt == FMT_P8 && t->pal_gen != dev->pal_gen)) return;
     t->dirty = 0;
+    t->pal_gen = dev->pal_gen;
     const Ps3Fmt *fi = fmt_info(t->fmt);
     u32 dst_pitch = (t->fmt == FMT_P8) ? t->w * 4 : t->pitch;
     u32 dst_size = (t->fmt == FMT_P8) ? dst_pitch * t->h : t->size;
@@ -535,8 +598,20 @@ static void tex_upload_if_dirty(Ps3Res *t) {
 /* ---- 资源 COM 方法 ---- */
 #define RES res_of(THIS)
 METHOD(r_QueryInterface, 3) { MEM32_W(ARG(2), THIS); return 0; }
-METHOD(r_AddRef, 1) { res_addref(THIS); return RES ? RES->refs : 0; }
-METHOD(r_Release, 1) { Ps3Res *r = RES; uint32_t n = r ? r->refs - 1 : 0; res_release(THIS); return n; }
+METHOD(r_AddRef, 1) {
+    Ps3Res *r = RES;
+    if (!r) return 0;
+    if (r->parent) r = r->parent;
+    return ++r->refs;
+}
+METHOD(r_Release, 1) {
+    Ps3Res *r = RES;
+    if (!r) return 0;
+    if (r->parent) r = r->parent;
+    uint32_t n = r->refs - 1;
+    res_release(THIS);
+    return n;
+}
 METHOD(r_GetDevice, 2) { MEM32_W(ARG(1), dev->obj); return 0; }
 METHOD(r_SetPrivateData, 5) { return 0; }
 METHOD(r_GetPrivateData, 4) { return D3DERR_INVALIDCALL; }
@@ -554,33 +629,38 @@ METHOD(t_GetLevelDesc, 3) {
     if (!t) return D3DERR_INVALIDCALL;
     uint32_t l = ARG(1), w = t->w >> l, h = t->h >> l;
     if (!w) w = 1; if (!h) h = 1;
-    uint32_t d[8] = {t->fmt, RES_SURFACE, t->usage, t->pool, t->size, 0, w, h};
+    uint32_t p = 0, sz = 0;
+    level_size(fmt_info(t->fmt), w, h, &p, &sz);
+    uint32_t d[8] = {t->fmt, RES_SURFACE, t->usage, t->pool, sz, 0, w, h};
     for (int i = 0; i < 8; i++) MEM32_W(ARG(2) + 4 * i, d[i]);
     return 0;
 }
-METHOD(t_GetSurfaceLevel, 3) {
-    Ps3Res *t = RES;
-    uint32_t l = ARG(1);
-    if (!t || l >= 14) return D3DERR_INVALIDCALL;
-    if (!t->surf[0][l]) {
+static Ps3Res *tex_level_surf(Ps3Res *t, uint32_t face, uint32_t l) {
+    if (!t || face >= 6 || l >= 14) return NULL;
+    if (!t->surf[face][l]) {
         uint32_t lw = t->w >> l; if (!lw) lw = 1;
         uint32_t lh = t->h >> l; if (!lh) lh = 1;
         Ps3Res *sr;
-        if (l == 0 && !(t->usage & 1)) {
+        if (face == 0 && l == 0 && !(t->usage & 1)) {
             /* Level 0 表面直接共享父纹理的影子内存，避免 CopyRects/LockRect 写入孤立副本 */
             sr = new_res(RES_SURFACE, vt_surf);
             sr->w = t->w; sr->h = t->h; sr->fmt = t->fmt;
             sr->pitch = t->pitch; sr->size = t->size; sr->mem = t->mem;
+            sr->mem_shared = 1;
         } else {
             uint32_t s = res_surface(lw, lh, t->fmt, t->usage & 1, 0);
             sr = res_of(s);
         }
-        sr->parent = t; sr->level = (int)l;
-        t->refs++;
-        t->surf[0][l] = sr->obj;
+        sr->parent = t; sr->face = (int)face; sr->level = (int)l;
+        t->surf[face][l] = sr->obj;
     }
-    res_addref(t->surf[0][l]);
-    MEM32_W(ARG(2), t->surf[0][l]);
+    return res_of(t->surf[face][l]);
+}
+METHOD(t_GetSurfaceLevel, 3) {
+    Ps3Res *sr = tex_level_surf(RES, 0, ARG(1));
+    if (!sr) return D3DERR_INVALIDCALL;
+    res_addref(sr->obj);
+    MEM32_W(ARG(2), sr->obj);
     return 0;
 }
 static uint32_t rect_mem_off(const Ps3Res *r, uint32_t rect_va) {
@@ -595,25 +675,37 @@ static uint32_t rect_mem_off(const Ps3Res *r, uint32_t rect_va) {
 }
 METHOD(t_LockRect, 5) {
     Ps3Res *t = RES;
-    if (!t) return D3DERR_INVALIDCALL;
-    MEM32_W(ARG(2), t->pitch);
-    MEM32_W(ARG(2) + 4, t->mem + rect_mem_off(t, ARG(3)));
-    t->dirty = 1;
+    uint32_t l = ARG(1);
+    Ps3Res *s = tex_level_surf(t, 0, l);
+    if (!s || !s->mem) return D3DERR_INVALIDCALL;
+    MEM32_W(ARG(2), s->pitch);
+    MEM32_W(ARG(2) + 4, s->mem + rect_mem_off(s, ARG(3)));
+    s->dirty = 1;
+    if (l == 0) t->dirty = 1;
     return 0;
 }
-METHOD(t_UnlockRect, 2) { if (RES) RES->dirty = 1; return 0; }
+METHOD(t_UnlockRect, 2) { Ps3Res *t = RES; if (t && ARG(1) == 0) t->dirty = 1; return 0; }
 METHOD(t_AddDirtyRect, 2) { if (RES) RES->dirty = 1; return 0; }
 
-METHOD(c_GetCubeMapSurface, 4) { return t_GetSurfaceLevel_impl(); }
-METHOD(c_LockRect, 6) {
-    Ps3Res *t = RES;
-    if (!t) return D3DERR_INVALIDCALL;
-    MEM32_W(ARG(3), t->pitch);
-    MEM32_W(ARG(3) + 4, t->mem + rect_mem_off(t, ARG(4)));
-    t->dirty = 1;
+METHOD(c_GetCubeMapSurface, 4) {
+    Ps3Res *sr = tex_level_surf(RES, ARG(1), ARG(2));
+    if (!sr) return D3DERR_INVALIDCALL;
+    res_addref(sr->obj);
+    MEM32_W(ARG(3), sr->obj);
     return 0;
 }
-METHOD(c_UnlockRect, 3) { if (RES) RES->dirty = 1; return 0; }
+METHOD(c_LockRect, 6) {
+    Ps3Res *t = RES;
+    uint32_t f = ARG(1), l = ARG(2);
+    Ps3Res *s = tex_level_surf(t, f, l);
+    if (!s || !s->mem) return D3DERR_INVALIDCALL;
+    MEM32_W(ARG(3), s->pitch);
+    MEM32_W(ARG(3) + 4, s->mem + rect_mem_off(s, ARG(4)));
+    s->dirty = 1;
+    if (f == 0 && l == 0) t->dirty = 1;
+    return 0;
+}
+METHOD(c_UnlockRect, 3) { Ps3Res *t = RES; if (t && ARG(1) == 0 && ARG(2) == 0) t->dirty = 1; return 0; }
 METHOD(c_AddDirtyRect, 3) { if (RES) RES->dirty = 1; return 0; }
 
 METHOD(s_GetContainer, 3) {
@@ -636,12 +728,12 @@ METHOD(s_LockRect, 4) {
     MEM32_W(ARG(1), s->pitch);
     MEM32_W(ARG(1) + 4, s->mem + rect_mem_off(s, ARG(2)));
     s->dirty = 1;
-    if (s->parent) s->parent->dirty = 1;
+    if (s->parent && s->face == 0 && s->level == 0) s->parent->dirty = 1;
     return 0;
 }
 METHOD(s_UnlockRect, 1) {
     Ps3Res *s = RES;
-    if (s) { s->dirty = 1; if (s->parent) s->parent->dirty = 1; }
+    if (s) { s->dirty = 1; if (s->parent && s->face == 0 && s->level == 0) s->parent->dirty = 1; }
     return 0;
 }
 
@@ -733,7 +825,20 @@ static u16 gcm_blend(uint32_t b) {
     case 8: return GCM_ONE_MINUS_DST_ALPHA;
     case 9: return GCM_DST_COLOR;
     case 10: return GCM_ONE_MINUS_DST_COLOR;
+    case 11: return GCM_SRC_ALPHA_SATURATE;
+    case 12: return GCM_SRC_ALPHA;
+    case 13: return GCM_ONE_MINUS_SRC_ALPHA;
     default: return GCM_ONE;
+    }
+}
+
+static u16 gcm_blend_op(uint32_t op) {
+    switch (op) {
+    case 2: return GCM_FUNC_SUBTRACT;
+    case 3: return GCM_FUNC_REVERSE_SUBTRACT;
+    case 4: return GCM_FUNC_MIN;
+    case 5: return GCM_FUNC_MAX;
+    default: return GCM_FUNC_ADD;
     }
 }
 
@@ -989,7 +1094,7 @@ static void eval_vs_1_1(const Ps3VS *vs, const float vin[16][4], const float c[9
         uint32_t mask = (dtok >> 16) & 0xFu;
         if (!mask) mask = 0xFu;
         if (dtype == 3) {
-            a0 = (int)floorf(res[0]);
+            a0 = (int)floorf(res[0] + 0.5f);
         } else {
             float *dst = NULL;
             if (dtype == 0 && dn < 12) dst = r[dn];
@@ -1037,7 +1142,7 @@ static u32 gcm_remap_for_fmt(uint32_t fmt) {
 }
 
 static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, uint32_t stride,
-                            uint32_t idx_va, int idx_32, uint32_t n_prims, uint32_t base_vtx) {
+                            uint32_t idx_va, int idx_32, uint32_t n_prims, uint32_t base_vtx, uint32_t min_vtx) {
     if (!n_verts || !n_prims || !stream_va) return;
     frame_draws++;
     static int dlog;
@@ -1059,15 +1164,22 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     float tf_b = (tf & 0xFF) * (1.0f / 255.0f);
     float tf_a = ((tf >> 24) & 0xFF) * (1.0f / 255.0f);
 
-    /* 判断阶段 0 是否需要采样纹理、以及顶点颜色如何映射到 sh4_fp (tex * vtx_color) */
-    int use_tex = (dev->ps != 0) ||
-                  (cop != 1 && !((cop == 2 && carg1 != 2) || (cop == 3 && carg2 != 2)));
+    /* 判断阶段 0 是否需要采样纹理（同时考虑 COLOROP 与 ALPHAOP） */
+    int col_uses_tex = (cop != 1) && !((cop == 2 && carg1 != 2) || (cop == 3 && carg2 != 2));
+    int alp_uses_tex = (aop != 1) && (aarg1 == 2 || (aop >= 3 && aarg2 == 2));
+    int use_tex = (dev->ps != 0) || col_uses_tex || alp_uses_tex;
     int col_tex_only = (!dev->ps) && ((cop == 2 && carg1 == 2) || (cop == 3 && carg2 == 2));
     int col_tfactor = (!dev->ps) && (((cop == 2) && carg1 == 3) || ((cop == 3) && carg2 == 3) ||
                                      ((cop >= 4 && cop <= 6) && (carg1 == 3 || carg2 == 3)));
     int alp_tex_only = (!dev->ps) && ((aop == 2 && aarg1 == 2) || (aop == 3 && aarg2 == 2));
     int alp_tfactor = (!dev->ps) && (((aop == 2) && aarg1 == 3) || ((aop == 3) && aarg2 == 3) ||
                                      ((aop >= 4 && aop <= 6) && (aarg1 == 3 || aarg2 == 3)));
+
+    /* 提前同时预留顶点与索引缓冲，避免写入索引时触发回绕覆盖刚写入的顶点数据 */
+    u32 n_idx = idx_va ? prim_verts(pt, n_prims) : 0;
+    u32 vbytes = ((u32)(n_verts * sizeof(Ps3Vtx)) + 15u) & ~15u;
+    u32 ibytes = idx_va ? (((n_idx * (idx_32 ? 4u : 2u)) + 15u) & ~15u) : 0;
+    rsx_scratch_reserve(vbytes + ibytes);
 
     u32 vbuf_off = 0;
     Ps3Vtx *vout = rsx_scratch_alloc(n_verts * sizeof(Ps3Vtx), &vbuf_off);
@@ -1083,7 +1195,7 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         st_stride[0] = stride;
         for (int s = 1; s < 16; s++) {
             Ps3Res *vb = res_of(dev->stream[s]);
-            st_base[s] = vb ? (vb->mem + base_vtx * dev->stride[s]) : 0;
+            st_base[s] = vb ? (vb->mem + (base_vtx + min_vtx) * dev->stride[s]) : 0;
             st_stride[s] = dev->stride[s];
         }
 
@@ -1151,16 +1263,25 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         }
     }
 
+    float vpx = dev->vp_x >= 0.0f ? dev->vp_x : 0.0f;
+    float vpy = dev->vp_y >= 0.0f ? dev->vp_y : 0.0f;
+    float vpw = dev->vp_w > 0.0f ? dev->vp_w : (float)cur_rt_w;
+    float vph = dev->vp_h > 0.0f ? dev->vp_h : (float)cur_rt_h;
+    if (vpx + vpw > (float)cur_rt_w) vpw = (float)cur_rt_w - vpx;
+    if (vpy + vph > (float)cur_rt_h) vph = (float)cur_rt_h - vpy;
+    if (vpw < 1.0f) { vpx = 0.0f; vpw = (float)cur_rt_w; }
+    if (vph < 1.0f) { vpy = 0.0f; vph = (float)cur_rt_h; }
+    float zmin = dev->vp_minz, zmax = dev->vp_maxz;
+    if (zmax <= zmin) { zmin = 0.0f; zmax = 1.0f; }
+
     float mvp[16], mv[16], mvp_t[16];
     if (vs && vs->has_func) {
         /* 顶点着色器已将 oPos 变换到裁剪空间，GPU 顶点程序使用单位矩阵直通 */
         mat_ident(mvp_t);
     } else if (rhw) {
-        float w = dev->vp_w > 0 ? dev->vp_w : (float)dev->bb_w;
-        float h = dev->vp_h > 0 ? dev->vp_h : (float)dev->bb_h;
         memset(mvp, 0, sizeof mvp);
-        mvp[0] = 2.0f / w;  mvp[3] = -1.0f;
-        mvp[5] = -2.0f / h; mvp[7] = 1.0f;
+        mvp[0] = 2.0f / vpw;  mvp[3] = -1.0f - 2.0f * vpx / vpw;
+        mvp[5] = -2.0f / vph; mvp[7] = 1.0f + 2.0f * vpy / vph;
         mvp[10] = 1.0f;
         mvp[15] = 1.0f;
         memcpy(mvp_t, mvp, 64);
@@ -1171,12 +1292,15 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     }
 
     rsxSetViewportClip(gcm_ctx, 0, cur_rt_w, cur_rt_h);
-    rsxSetViewport(gcm_ctx, 0, 0, cur_rt_w, cur_rt_h, 0.0f, 1.0f,
-                   (const f32[4]){cur_rt_w * 0.5f, cur_rt_h * -0.5f, 1.0f, 0.0f},
-                   (const f32[4]){cur_rt_w * 0.5f, cur_rt_h * 0.5f, 0.0f, 0.0f});
-    rsxSetScissor(gcm_ctx, 0, 0, cur_rt_w, cur_rt_h);
+    rsxSetViewport(gcm_ctx, (u16)vpx, (u16)vpy, (u16)vpw, (u16)vph, zmin, zmax,
+                   (const f32[4]){vpw * 0.5f, vph * -0.5f, zmax - zmin, 0.0f},
+                   (const f32[4]){vpx + vpw * 0.5f, vpy + vph * 0.5f, zmin, 0.0f});
+    rsxSetScissor(gcm_ctx, (u16)vpx, (u16)vpy, (u16)vpw, (u16)vph);
 
-    rsxSetColorMask(gcm_ctx, GCM_COLOR_MASK_A | GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B);
+    uint32_t cwe = dev->rs[168];  /* D3DRS_COLORWRITEENABLE */
+    u32 cmask = ((cwe & 1) ? GCM_COLOR_MASK_R : 0) | ((cwe & 2) ? GCM_COLOR_MASK_G : 0) |
+                ((cwe & 4) ? GCM_COLOR_MASK_B : 0) | ((cwe & 8) ? GCM_COLOR_MASK_A : 0);
+    rsxSetColorMask(gcm_ctx, cmask);
     if (dev->rs[15]) {  /* D3DRS_ALPHATESTENABLE */
         u32 afn = (dev->rs[25] >= 1 && dev->rs[25] <= 8) ? (0x0200u + dev->rs[25] - 1) : GCM_ALWAYS;
         rsxSetAlphaTestEnable(gcm_ctx, GCM_TRUE);
@@ -1185,8 +1309,8 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         rsxSetAlphaTestEnable(gcm_ctx, GCM_FALSE);
     }
     rsxSetStencilTestEnable(gcm_ctx, GCM_FALSE);
-    rsxSetDepthTestEnable(gcm_ctx, dev->rs[7] ? GCM_TRUE : GCM_FALSE);
-    rsxSetDepthWriteEnable(gcm_ctx, dev->rs[14] ? GCM_TRUE : GCM_FALSE);
+    rsxSetDepthTestEnable(gcm_ctx, (dev->rs[7] && dev->ds) ? GCM_TRUE : GCM_FALSE);
+    rsxSetDepthWriteEnable(gcm_ctx, (dev->rs[14] && dev->ds) ? GCM_TRUE : GCM_FALSE);
     u32 zfn = (dev->rs[23] >= 1 && dev->rs[23] <= 8) ? (0x0200u + dev->rs[23] - 1) : GCM_LEQUAL;
     rsxSetDepthFunc(gcm_ctx, zfn);
     if (dev->rs[22] == 1) {
@@ -1202,9 +1326,13 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
 
     if (dev->rs[27]) {  /* D3DRS_ALPHABLENDENABLE */
         rsxSetBlendEnable(gcm_ctx, GCM_TRUE);
-        u16 sb = gcm_blend(dev->rs[19]), db = gcm_blend(dev->rs[20]);
+        u16 sb, db;
+        if (dev->rs[19] == 12) { sb = GCM_SRC_ALPHA; db = GCM_ONE_MINUS_SRC_ALPHA; }
+        else if (dev->rs[19] == 13) { sb = GCM_ONE_MINUS_SRC_ALPHA; db = GCM_SRC_ALPHA; }
+        else { sb = gcm_blend(dev->rs[19]); db = gcm_blend(dev->rs[20]); }
         rsxSetBlendFunc(gcm_ctx, sb, db, sb, db);
-        rsxSetBlendEquation(gcm_ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
+        u16 bop = gcm_blend_op(dev->rs[171]);
+        rsxSetBlendEquation(gcm_ctx, bop, bop);
     } else {
         rsxSetBlendEnable(gcm_ctx, GCM_FALSE);
     }
@@ -1268,15 +1396,22 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxBindVertexArrayAttrib(gcm_ctx, 8, 0, vbuf_off + 32, sizeof(Ps3Vtx), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
 
     if (idx_va) {
-        u32 n_idx = prim_verts(pt, n_prims);
         u32 ib_off = 0;
         if (idx_32) {
             u32 *io = rsx_scratch_alloc(n_idx * 4, &ib_off);
-            for (u32 i = 0; i < n_idx; i++) io[i] = MEM32(idx_va + i * 4);
+            for (u32 i = 0; i < n_idx; i++) {
+                u32 idx = MEM32(idx_va + i * 4);
+                idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                io[i] = idx < n_verts ? idx : (n_verts - 1);
+            }
             rsxDrawIndexArray(gcm_ctx, gcm_prim(pt), ib_off, n_idx, GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
         } else {
             u16 *io = rsx_scratch_alloc(n_idx * 2, &ib_off);
-            for (u32 i = 0; i < n_idx; i++) io[i] = MEM16(idx_va + i * 2);
+            for (u32 i = 0; i < n_idx; i++) {
+                u32 idx = MEM16(idx_va + i * 2);
+                idx = (idx >= min_vtx) ? (idx - min_vtx) : 0;
+                io[i] = (u16)(idx < n_verts ? idx : (n_verts - 1));
+            }
             rsxDrawIndexArray(gcm_ctx, gcm_prim(pt), ib_off, n_idx, GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
         }
     } else {
@@ -1313,17 +1448,20 @@ static void device_reset(uint32_t pp) {
     uint32_t w = MEM32(pp), h = MEM32(pp + 4);
     if (!w || !h) { w = rt_res_w; h = rt_res_h; }
     dev->bb_w = w; dev->bb_h = h;
+    if (dev->rt) { res_release(dev->rt); dev->rt = 0; }
+    if (dev->ds) { res_release(dev->ds); dev->ds = 0; }
     if (dev->backbuffer) res_release(dev->backbuffer);
     if (dev->autodepth) res_release(dev->autodepth);
     dev->backbuffer = res_surface(w, h, FMT_A8R8G8B8, 1, 0);
     dev->autodepth = res_surface(w, h, FMT_D24S8, 0, 1);
-    dev->rt = dev->backbuffer;
-    dev->ds = dev->autodepth;
+    dev->rt = dev->backbuffer; res_addref(dev->rt);
+    dev->ds = dev->autodepth; if (dev->ds) res_addref(dev->ds);
     dev->vp_x = 0; dev->vp_y = 0; dev->vp_w = (float)w; dev->vp_h = (float)h; dev->vp_minz = 0; dev->vp_maxz = 1;
     mat_ident(dev->view); mat_ident(dev->proj);
     for (int i = 0; i < 4; i++) mat_ident(dev->world[i]);
     for (int i = 0; i < MAX_STAGES; i++) mat_ident(dev->texm[i]);
     dev->rs[7] = 1; dev->rs[14] = 1; dev->rs[19] = 2; dev->rs[20] = 1; dev->rs[22] = 3; dev->rs[23] = 4;
+    dev->rs[25] = 8; dev->rs[60] = 0xFFFFFFFFu; dev->rs[168] = 0xFu; dev->rs[171] = 1;
     rsx_bind_targets();
 }
 
@@ -1489,6 +1627,8 @@ METHOD(dev_SetRenderTarget, 3) {
     if (ARG(2)) { res_addref(ARG(2)); }
     res_release(dev->ds);
     dev->ds = ARG(2);
+    Ps3Res *r = res_of(dev->rt);
+    if (r) { dev->vp_x = 0; dev->vp_y = 0; dev->vp_w = (float)r->w; dev->vp_h = (float)r->h; }
     rsx_bind_targets();
     return 0;
 }
@@ -1512,16 +1652,16 @@ METHOD(dev_Clear, 7) {
         rsxSetClearColor(gcm_ctx, color);
         mask |= GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A;
     }
-    if (flags & 2) {
+    if ((flags & 2) && dev->ds) {
         /* RSX 清除深度缓冲受 DepthWriteEnable 限制，清除前必须显式开启深度写入 */
         rsxSetDepthWriteEnable(gcm_ctx, GCM_TRUE);
         mask |= GCM_CLEAR_Z;
     }
-    if (flags & 4) {
+    if ((flags & 4) && dev->ds) {
         rsxSetStencilMask(gcm_ctx, 0xFF);
         mask |= GCM_CLEAR_S;
     }
-    if (flags & 6) rsxSetClearDepthStencil(gcm_ctx, ((u32)(z * 0xFFFFFF) << 8) | (ARG(6) & 0xFF));
+    if ((flags & 6) && dev->ds) rsxSetClearDepthStencil(gcm_ctx, ((u32)(z * 0xFFFFFF) << 8) | (ARG(6) & 0xFF));
     if (mask) {
         if (count && prects) {
             for (uint32_t i = 0; i < count; i++) {
@@ -1620,9 +1760,10 @@ static void sb_xfer(Ps3StateBlock *b, int apply) {
         }
         if (b->mask.tex[s]) {
             if (apply) {
-                if (b->tex[s]) res_addref(b->tex[s]);
+                uint32_t nt = (b->tex[s] && res_of(b->tex[s])) ? b->tex[s] : 0;
+                if (nt) res_addref(nt);
                 res_release(dev->tex[s]);
-                dev->tex[s] = b->tex[s];
+                dev->tex[s] = nt;
             } else {
                 b->tex[s] = dev->tex[s];
             }
@@ -1711,34 +1852,43 @@ METHOD(dev_ValidateDevice, 2) { MEM32_W(ARG(1), 1); return 0; }
 METHOD(dev_SetPaletteEntries, 3) {
     uint32_t p = ARG(1) & 0xFF;
     for (int i = 0; i < 256; i++) dev->palette[p][i] = MEM32(ARG(2) + 4 * i);
+    dev->pal_gen++;
     return 0;
 }
 METHOD(dev_GetPaletteEntries, 3) { return 0; }
-METHOD(dev_SetCurrentTexturePalette, 2) { dev->cur_palette = ARG(1); return 0; }
+METHOD(dev_SetCurrentTexturePalette, 2) { dev->cur_palette = ARG(1); dev->pal_gen++; return 0; }
 METHOD(dev_GetCurrentTexturePalette, 2) { MEM32_W(ARG(1), dev->cur_palette); return 0; }
 
 METHOD(dev_DrawPrimitive, 4) {
     Ps3Res *vb = res_of(dev->stream[0]);
     if (!vb || !dev->stride[0]) return 0;
-    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(3)), vb->mem + ARG(2) * dev->stride[0], dev->stride[0], 0, 0, ARG(3), ARG(2));
+    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(3)), vb->mem + ARG(2) * dev->stride[0], dev->stride[0], 0, 0, ARG(3), ARG(2), 0);
     return 0;
 }
 METHOD(dev_DrawIndexedPrimitive, 6) {
     Ps3Res *vb = res_of(dev->stream[0]), *ib = res_of(dev->ib);
     if (!vb || !ib || !dev->stride[0]) return 0;
     int idx32 = (ib->fmt == FMT_INDEX32);
-    /* 索引缓冲区中的索引相对于 base_vertex，需包含 MinIndex (ARG(2)) 之前的顶点槽位 */
-    rsx_draw_common(ARG(1), ARG(2) + ARG(3), vb->mem + dev->base_vertex * dev->stride[0], dev->stride[0],
-                    ib->mem + ARG(4) * (idx32 ? 4 : 2), idx32, ARG(5), dev->base_vertex);
+    uint32_t min_v = ARG(2), num_v = ARG(3);
+    uint32_t max_v = vb->size / dev->stride[0];
+    uint32_t start_v = dev->base_vertex + min_v;
+    if (start_v >= max_v) return 0;
+    if (num_v > max_v - start_v) num_v = max_v - start_v;
+    rsx_draw_common(ARG(1), num_v, vb->mem + start_v * dev->stride[0], dev->stride[0],
+                    ib->mem + ARG(4) * (idx32 ? 4 : 2), idx32, ARG(5), dev->base_vertex, min_v);
     return 0;
 }
 METHOD(dev_DrawPrimitiveUP, 5) {
-    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(2)), ARG(3), ARG(4), 0, 0, ARG(2), 0);
+    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(2)), ARG(3), ARG(4), 0, 0, ARG(2), 0, 0);
+    if (dev->stream[0]) { res_release(dev->stream[0]); dev->stream[0] = 0; dev->stride[0] = 0; }
     return 0;
 }
 METHOD(dev_DrawIndexedPrimitiveUP, 9) {
     int idx32 = (ARG(6) == FMT_INDEX32);
-    rsx_draw_common(ARG(1), ARG(2) + ARG(3), ARG(7), ARG(8), ARG(5), idx32, ARG(4), 0);
+    uint32_t min_v = ARG(2), num_v = ARG(3);
+    rsx_draw_common(ARG(1), num_v, ARG(7) + min_v * ARG(8), ARG(8), ARG(5), idx32, ARG(4), 0, min_v);
+    if (dev->stream[0]) { res_release(dev->stream[0]); dev->stream[0] = 0; dev->stride[0] = 0; }
+    if (dev->ib) { res_release(dev->ib); dev->ib = 0; }
     return 0;
 }
 
@@ -1874,7 +2024,7 @@ static int surf_vram_info(Ps3Res *s, u32 *off, u32 *pitch, u32 *w, u32 *h) {
         *off = disp_off[cur_fb]; *pitch = disp_pitch; *w = disp_w; *h = disp_h;
         return 1;
     }
-    if (s->parent && s->parent->vram) {
+    if (s->parent && (s->parent->usage & 1) && s->parent->vram && s->parent->gcm_pitch) {
         *off = s->parent->vram_off; *pitch = s->parent->gcm_pitch; *w = s->parent->w; *h = s->parent->h;
         return 1;
     }
@@ -1936,7 +2086,7 @@ METHOD(dev_CopyRects, 6) {
             }
         }
         dst->dirty = 1;
-        if (dst->parent) dst->parent->dirty = 1;
+        if (dst->parent && dst->face == 0 && dst->level == 0) dst->parent->dirty = 1;
     }
     return 0;
 }

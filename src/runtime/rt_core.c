@@ -146,6 +146,7 @@ typedef struct Ps3Blk {
 
 static uint32_t heap_top = HEAP_LO, heap_committed = HEAP_LO;
 static uint32_t heap_used_bytes;
+static uint32_t last_blk_va;
 #define HEAP_COMMIT_STEP (1u << 20)
 static pthread_mutex_t heap_mx = PTHREAD_MUTEX_INITIALIZER;
 
@@ -197,10 +198,12 @@ static void release_block(uint32_t blk) {
             b = prv;
         }
     }
-    /* Update next block's prev pointer. */
+    /* Update next block's prev pointer, or last_blk_va if this is the final physical block. */
     if (blk + sz < heap_top) {
         Ps3Blk *nxt = GPTR(blk + sz);
         nxt->prev = sz;
+    } else {
+        last_blk_va = blk;
     }
     FREE_NEXT(blk) = free_list_head;
     free_list_head = blk;
@@ -227,6 +230,8 @@ uint32_t galloc(uint32_t size) {
                 rem->req = 0;
                 if (rem_va + (bsz - need) < heap_top) {
                     ((Ps3Blk *)GPTR(rem_va + (bsz - need)))->prev = bsz - need;
+                } else {
+                    last_blk_va = rem_va;
                 }
                 FREE_NEXT(rem_va) = free_list_head;
                 free_list_head = rem_va;
@@ -250,10 +255,6 @@ uint32_t galloc(uint32_t size) {
     if ((uint64_t)heap_top + need > HEAP_HI) rt_fatal("guest heap exhausted (%u bytes, top=%08X, used=%u)", size, heap_top, heap_used_bytes);
     uint32_t blk = heap_top;
     uint32_t prev_sz = 0;
-    if (heap_top > HEAP_LO) {
-        /* Scan backwards isn't needed if we track last_blk_size. */
-    }
-    static uint32_t last_blk_va;
     if (last_blk_va) prev_sz = BLK_SIZE((Ps3Blk *)GPTR(last_blk_va));
     heap_top += need;
     if (heap_top > heap_committed) {
