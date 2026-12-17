@@ -28,9 +28,8 @@
   - 新增 `MODULATE2X`（[shaders/sh4_fp2x.fpa](shaders/sh4_fp2x.fpa)）与 `MODULATE4X`（[shaders/sh4_fp4x.fpa](shaders/sh4_fp4x.fpa)）片段着色器，完整匹配游戏内光照与贴图倍率混合。
   - 实现 `IDirect3DDevice8::SetGammaRamp` 联动 `dev_Present` 的零拷贝硬件乘法混合亮度调节（`GCM_DST_COLOR + GCM_ONE`），保留纯黑像素同时支持游戏内 Gamma 调整。
   - 优化 RSX 命令缓冲回绕策略（在 `dev_Present` 处于 448 KB 安全回绕），解决 `librsx` 分段回调失步引起的翻页超时与黑屏问题。
-- **音频与输入**：`libaudio` 48 kHz 立体声输出与 `io/pad` 端口 0 手柄输入（含震动）已接通。
-- **真机状态**：尚未在 PS3 实机验证。产物为 PSL1GHT `make_self` 生成的 SELF，需要 CFW（自制系统）运行。
-- **过场动画**：`movie/*.pac` 中的 MPEG-1 视频通过 DirectShow 垫片跳过（直接返回 `EC_COMPLETE`），暂不播放。
+- **音频、输入与过场动画**：`libaudio` 48 kHz 立体声输出、`io/pad` 端口 0 手柄输入（含死区与震动），以及基于 `pl_mpeg` 的 `movie/*.pac` MPEG-1 视频与 MP2 音轨解码（[src/win32/dshow.c](src/win32/dshow.c)）均已接通。
+- **真机状态**：尚未在 PS3 实机验证。产物为 PSL1GHT `make_self` 生成的 SELF 或通过 [build_pkg.py](build_pkg.py) 打包的 NPDRM PKG，需要 CFW（自制系统）运行。
 - **调试提示**：PS3 环境无崩溃 backtrace，排查问题请查看 `TTY.log` / stderr 输出。
 
 ---
@@ -138,17 +137,17 @@ trace=0
 - **CRT 函数替换（[src/game/sh4.c](src/game/sh4.c)）**：将静态链接 CRT 中的两处 `memcpy`（`0x57FE90`、`0x576BC0`）替换为手写安全实现。
 - **新增 Win32 导入垫片**：补齐 SH4 用到但 SH3 未用到的 API，包括 `GetVersion`、`RtlUnwind`、`MsgWaitForMultipleObjects`、`GetQueueStatus`、`PostThreadMessageA`、`GetDesktopWindow`、`DestroyWindow`、`UnregisterClassA`、`GetWindowPlacement`、`GetClientRect`、`RegSetValueExA`、`RegDeleteValueA`、`ImmAssociateContextEx`。
 - **注册表与可选 DLL**：`SOFTWARE\Konami\SILENT HILL 4\1.00.000` 可正常打开并返回空值，由游戏使用默认配置；`CheckSpec.dll` 与 `drc.dll` 故意不桥接，游戏通过 `LoadLibraryA` 拿到 `NULL` 后自动跳过。
-- **DirectShow 跳过（[src/win32/dshow.c](src/win32/dshow.c)）**：Filter Graph 接受 pin 连接并在 `Run` 后立即发送 `EC_COMPLETE`，使过场动画跳过而不触发错误。
+- **DirectShow 过场解码（[src/win32/dshow.c](src/win32/dshow.c)）**：通过 `pl_mpeg` 解码 `movie/*.pac` 中的 MPEG-1 视频与 MP2 音轨（线性重采样至 48 kHz 送入 `dsound` 混音器），并直接投递至游戏自身的视频渲染器。
 - **CPU 指令集回退**：exe 中包含 D3DX 的 3DNow! 与 SSE2 路径（重编译阶段保留为 TODO stub），运行时向游戏报告无此扩展，使其自动走常规 x87 路径。
 
 ---
 
 ## 已知限制
 
-- 过场动画（`.pac` MPEG-1）暂不播放。
-- D3D8 仅覆盖本作实际使用的子集：一套固定顶点/片段着色器组合（含 1x/2x/4x 调制），未实现硬件模板缓冲、自定义裁剪面与复杂多重纹理混合。
-- 尚未在 PS3 实机验证，实机上的访客堆上限与 RSX 显存分配可能需要进一步微调。
-- 崩溃时无调用栈（backtrace），需依赖 TTY 日志排查。
+- **PS3 实机（CFW）尚未验证**：目前所有功能与性能均在 RPCS3 下测试；真机上的访客堆上限、C 堆余量与 RSX 显存分配可能仍需微调。
+- **D3D8 仅覆盖本作使用子集**：[src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) 已支持 `vs_1_1` SIMD 软解、`ps_1_1` 常量 Alpha 覆盖、Swizzled 纹理与 Mipmap、立方体贴图上传及 1x/2x/4x 调制，但未实现硬件模板缓冲、自定义裁剪面与通用复杂多阶段纹理混合。
+- **极端密集场景的 CPU 顶点着色开销**：由于 `vs_1_1` 顶点着色器目前在 PPU 端以 SIMD 方式软件求值（尚未完全下放至 RSX 硬件顶点程序），在单帧 300+ draw calls 的密集实时过场中仍可能出现掉帧。
+- **崩溃时无调用栈（backtrace）**：需依赖 `TTY.log` / `RPCS3.log` 排查。
 
 ---
 

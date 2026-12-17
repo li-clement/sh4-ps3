@@ -28,9 +28,8 @@ The runtime started from cutarev's [sh2-nx](https://github.com/cutarev/sh2-nx) /
   - Added `MODULATE2X` ([shaders/sh4_fp2x.fpa](shaders/sh4_fp2x.fpa)) and `MODULATE4X` ([shaders/sh4_fp4x.fpa](shaders/sh4_fp4x.fpa)) fragment shaders to match the game's lighting and texture modulation stages.
   - Implemented `IDirect3DDevice8::SetGammaRamp` wired to a zero-copy multiplicative blend pass (`GCM_DST_COLOR + GCM_ONE`) in `dev_Present`, preserving pure black pixels while enabling in-game brightness adjustment.
   - Stabilized RSX command buffer wrapping (safe wrap at 448 KB inside `dev_Present`), resolving `librsx` 32 KB segment callback desyncs that previously caused flip timeouts and black screens.
-- **Audio & Input**: `libaudio` 48 kHz stereo output and `io/pad` port 0 (with rumble) are wired up.
-- **Real Hardware**: Untested on physical PS3 hardware. Output is a PSL1GHT SELF (`make_self`), which requires CFW (custom firmware).
-- **FMVs**: MPEG-1 cutscenes in `movie/*.pac` are currently skipped via the DirectShow shim (returning `EC_COMPLETE` immediately).
+- **Audio, Input & FMVs**: `libaudio` 48 kHz stereo output, `io/pad` port 0 (with deadzone & rumble), and `movie/*.pac` MPEG-1 + MP2 audio FMV playback (via `pl_mpeg` in [src/win32/dshow.c](src/win32/dshow.c)) are all working.
+- **Real Hardware**: Untested on physical PS3 hardware. Output is a PSL1GHT SELF (`make_self`) or NPDRM PKG ([build_pkg.py](build_pkg.py)), which requires CFW (custom firmware).
 - **Debugging**: No crash backtrace is available on PS3; inspect `TTY.log` / stderr for diagnostics.
 
 ---
@@ -138,17 +137,17 @@ Ported from ThirteenAG's [SilentHill4.WidescreenFix](https://github.com/Thirteen
 - **CRT overrides ([src/game/sh4.c](src/game/sh4.c))**: Replaces two statically linked CRT `memcpy` routines (`0x57FE90`, `0x576BC0`) with manual implementations.
 - **Additional Win32 shims**: `GetVersion`, `RtlUnwind`, `MsgWaitForMultipleObjects`, `GetQueueStatus`, `PostThreadMessageA`, `GetDesktopWindow`, `DestroyWindow`, `UnregisterClassA`, `GetWindowPlacement`, `GetClientRect`, `RegSetValueExA`, `RegDeleteValueA`, and `ImmAssociateContextEx`.
 - **Registry & optional DLLs**: `SOFTWARE\Konami\SILENT HILL 4\1.00.000` opens cleanly with empty values so the game uses defaults; `CheckSpec.dll` and `drc.dll` are intentionally unbridged (`LoadLibraryA` returns `NULL`, which the game skips gracefully).
-- **DirectShow stub ([src/win32/dshow.c](src/win32/dshow.c))**: Accepts filter graph pin connections and fires `EC_COMPLETE` immediately on `Run`, skipping FMVs without errors.
+- **DirectShow FMV decoder ([src/win32/dshow.c](src/win32/dshow.c))**: Decodes MPEG-1 video and MP2 audio from `movie/*.pac` via `pl_mpeg`, resamples audio to 48 kHz into `dsound`, and feeds frames into the game's video renderer filter.
 - **CPU feature fallback**: D3DX 3DNow! and SSE2 paths in the executable are left as lifter stubs; the runtime reports neither extension so the game executes the standard x87 path.
 
 ---
 
 ## Known Limitations
 
-- FMV cutscenes (`.pac` MPEG-1) are not played.
-- D3D8 covers only the subset used by this title: fixed VS/FS pairs (with 1x/2x/4x modulation), without stencil buffer, user clip planes, or complex multi-texture blending.
-- Real PS3 hardware has not been tested; guest heap size and RSX VRAM budgets may need tuning on hardware.
-- No crash backtrace on PS3; rely on TTY output.
+- **Real PS3 hardware (CFW) untested**: All verification so far has been in RPCS3; guest heap size, C heap reserve, and RSX VRAM budgets may still require tuning on physical hardware.
+- **Partial D3D8 coverage**: [src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) implements the subset used by this title (including SIMD `vs_1_1` evaluation, `ps_1_1` constant alpha overlays, swizzled/mipped textures, cubemap uploads, and 1x/2x/4x modulation), but does not implement hardware stencil buffers, user clip planes, or arbitrary multi-stage blending.
+- **CPU vertex shading overhead in dense scenes**: Because `vs_1_1` vertex shaders are evaluated via SIMD on the PPU rather than compiled to native RSX vertex programs, scenes with very high draw-call counts (300+ draws/frame in complex real-time cutscenes) can still drop frames.
+- **No crash backtrace**: Rely on `TTY.log` / `RPCS3.log` for diagnostics on PS3.
 
 ---
 
