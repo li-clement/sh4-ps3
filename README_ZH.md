@@ -37,6 +37,23 @@
 
 ## 构建指南
 
+### 一键生成 PS3 PKG（支持 macOS / Windows）
+
+准备好 GOG 版《Silent Hill 4》游戏目录并安装好 `ps3toolchain` + `PSL1GHT` 后，直接运行 [build_pkg.py](build_pkg.py) 即可自动完成静态重编译（如尚未生成）、交叉编译与标准 `.pkg` 安装包打包（Title ID：`SH4PS3001`）：
+
+```sh
+# 完整安装包（包含 EBOOT.BIN、sh4.exe、data/、demo/、sound/、movie/）
+python3 build_pkg.py --game-dir "/path/to/Silent Hill 4"
+
+# 轻量启动器包（约 8.5 MB，不含大资源；适合自行通过 FTP 上传资源到 /dev_hdd0/game/SH4PS3001/USRDIR/）
+python3 build_pkg.py --game-dir "/path/to/Silent Hill 4" --lite
+```
+
+- 原生支持 **macOS**、**Linux** 与 **Windows**（自动探测 `PS3DEV`，在无 `make` 的 Windows 环境下会自动使用 Python 多线程并行编译）。
+- 常用参数：`--no-movie`（跳过 `movie/` 节省约 620 MB）、`--resolution 1280x720`、`--ps3dev <路径>`、`--regen`、`--clean`。
+
+### 手动分步构建
+
 仓库不包含自动生成的重编译源码（`src/recomp/gen/`），因此需要先从原版 exe 生成 C 代码，再编译 PS3 目标：
 
 ```sh

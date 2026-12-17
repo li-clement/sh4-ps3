@@ -37,6 +37,23 @@ The runtime started from cutarev's [sh2-nx](https://github.com/cutarev/sh2-nx) /
 
 ## Building
 
+### One-Click PS3 PKG (macOS & Windows)
+
+Once you have your GOG *Silent Hill 4* folder ready and `ps3toolchain` + `PSL1GHT` installed, run [build_pkg.py](build_pkg.py) to automatically run static recompilation (if needed), compile the PS3 binary, and package a ready-to-install `.pkg` (`SH4PS3001`):
+
+```sh
+# Full PKG (includes EBOOT.BIN, sh4.exe, data/, demo/, sound/, movie/)
+python3 build_pkg.py --game-dir "/path/to/Silent Hill 4"
+
+# Lite PKG (~8.5 MB launcher only; copy data/demo/sound/movie to /dev_hdd0/game/SH4PS3001/USRDIR/ via FTP)
+python3 build_pkg.py --game-dir "/path/to/Silent Hill 4" --lite
+```
+
+- Works natively on **macOS**, **Linux**, and **Windows** (automatically detects `PS3DEV`, falls back to parallel Python compilation if `make` is unavailable).
+- Useful flags: `--no-movie` (skips `movie/` to save ~620 MB), `--resolution 1280x720`, `--ps3dev <path>`, `--regen`, `--clean`.
+
+### Manual Build
+
 Generated recompiled sources (`src/recomp/gen/`) are not checked into git. You must regenerate them from your own `SILENT HILL 4.exe` first, then build the PS3 binary:
 
 ```sh

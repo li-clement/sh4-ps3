@@ -16,6 +16,8 @@ __pycache__/
 *.pac
 
 # Build outputs.
+/build_pkg_stage/
+*.pkg
 *.elf
 *.self
 *.o
