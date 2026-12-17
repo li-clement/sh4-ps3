@@ -4,6 +4,8 @@
 
 > **状态：在 RPCS3 中已能启动、进入游戏并持续稳定渲染；PS3 真机（CFW）尚未验证。本仓库不包含任何游戏本体文件。**
 
+![Silent Hill 4: The Room 在 RPCS3 上的标题画面](docs/screenshot_title.png)
+
 ---
 
 ## 这是什么

@@ -4,6 +4,8 @@
 
 > **Status: Boots and renders continuously in RPCS3; not yet verified on real PS3 (CFW) hardware. This repository contains no copyrighted game files.**
 
+![Silent Hill 4: The Room title screen running in RPCS3](docs/screenshot_title.png)
+
 ---
 
 ## Overview
