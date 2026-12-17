@@ -79,16 +79,30 @@ void d3d8_mark_video_textures_dirty(void) {
         if (video_texs[i]) video_texs[i]->dirty = 1;
 }
 typedef struct {
-    int used, has_func, uses_c94, uses_c7, uses_rcp;
-    int pos_off, pos_type;  /* D3DVSDT_FLOAT3=2, FLOAT4=3 */
+    int stream, off, type;
+} Ps3VsIn;
+
+typedef struct {
+    uint8_t op, n_prm;
+    uint32_t prm[4];
+} Ps3VsInst;
+
+typedef struct {
+    int used, has_func;
+    Ps3VsIn in[16];
+    float consts[96][4];
+    uint8_t const_set[96];
+    Ps3VsInst *insts;
+    int n_insts;
+    int pos_off, pos_type;  /* 非着色器声明（FFP decl）回退偏移 */
     int diff_off;           /* -1 若无 */
     int tex_off;            /* -1 若无 */
 } Ps3VS;
-static Ps3VS vs_table[256];
+static Ps3VS vs_table[1024];
 #define VS_BASE 0xF0000001u
 
 static Ps3VS *vs_of(uint32_t h) {
-    return (h >= VS_BASE && h - VS_BASE < 256 && vs_table[h - VS_BASE].used) ? &vs_table[h - VS_BASE] : NULL;
+    return (h >= VS_BASE && h - VS_BASE < 1024 && vs_table[h - VS_BASE].used) ? &vs_table[h - VS_BASE] : NULL;
 }
 
 static uint32_t next_slot = 1;
@@ -107,7 +121,7 @@ static u32 cur_rt_w = 1280, cur_rt_h = 720;
 static u32 *cmd_ring_begin;
 static u32 cmd_ring_off;
 
-/* 顶点/索引环形缓冲（位于 host_io 中，供每帧动态上传） */
+/* 顶点/索引环形缓冲（位于 RSX 显存中，供每帧动态上传） */
 #define RSX_SCRATCH_SIZE (8u << 20)
 static u8 *scratch_ptr;
 static u32 scratch_off;
@@ -121,7 +135,7 @@ static u32 fp_off, fp2x_off, fp4x_off;
 static u32 *white_tex_vram;
 static u32 white_tex_off;
 static uint16_t gamma_ramp[3][256];
-static float gamma_boost = 0.45f;  /* 默认 1.45x 亮度增益，纯黑保持为 0 */
+static float gamma_boost = 0.0f;  /* 启用完整 vs_1_1 光照后默认不额外拉亮，由 SetGammaRamp 驱动 */
 
 static void rsx_init_once(void) {
     if (gcm_ctx) return;
@@ -415,37 +429,105 @@ static uint32_t res_buffer(int kind, uint32_t size, uint32_t usage, uint32_t fmt
     return r->obj;
 }
 
+static int is_pow2(u32 v) { return v && (v & (v - 1)) == 0; }
+
+/* NV40/RSX 2D Morton (Z-order) swizzle 查表：支持矩形 2 的幂次纹理（最大 2048x2048） */
+static void build_morton_luts(u32 w, u32 h, u32 *xlut, u32 *ylut) {
+    u32 lw = 0, lh = 0;
+    while ((1u << lw) < w) lw++;
+    while ((1u << lh) < h) lh++;
+    u32 m = lw < lh ? lw : lh;
+    for (u32 x = 0; x < w; x++) {
+        u32 r = 0;
+        for (u32 b = 0; b < m; b++) r |= ((x >> b) & 1u) << (2u * b);
+        if (lw > m) r |= (x >> m) << (2u * m);
+        xlut[x] = r;
+    }
+    for (u32 y = 0; y < h; y++) {
+        u32 r = 0;
+        for (u32 b = 0; b < m; b++) r |= ((y >> b) & 1u) << (2u * b + 1u);
+        if (lh > m) r |= (y >> m) << (2u * m);
+        ylut[y] = r;
+    }
+}
+
 static void tex_upload_if_dirty(Ps3Res *t) {
     if (!t || !t->dirty || !t->mem) return;
     t->dirty = 0;
     const Ps3Fmt *fi = fmt_info(t->fmt);
     u32 dst_pitch = (t->fmt == FMT_P8) ? t->w * 4 : t->pitch;
     u32 dst_size = (t->fmt == FMT_P8) ? dst_pitch * t->h : t->size;
+    /* RSX 线性纹理 (LIN) 不支持 REPEAT/MIRRORED_REPEAT，2 的幂次贴图需用 SZ 模式 */
+    int use_sz = !(t->usage & 1) && is_pow2(t->w) && is_pow2(t->h) && t->w <= 2048 && t->h <= 2048;
+    u8 base_fmt = fi->gcm_fmt & (u8)(~GCM_TEXTURE_FORMAT_LIN);
     if (!t->vram) {
         t->vram = rsxMemalign(128, dst_size ? dst_size : 128);
         if (!t->vram) return;
         rsxAddressToOffset(t->vram, &t->vram_off);
-        t->gcm_fmt = fi->gcm_fmt;
-        t->gcm_pitch = dst_pitch;
     }
+    t->gcm_fmt = base_fmt | (use_sz ? GCM_TEXTURE_FORMAT_SWZ : GCM_TEXTURE_FORMAT_LIN);
+    t->gcm_pitch = use_sz ? 0 : dst_pitch;
+
     const u8 *src = (const u8 *)GPTR(t->mem);
-    if (t->fmt == FMT_P8) {
+    if (fi->block) {
+        /* RSX 上 DXT1/DXT3/DXT5 即使在 SZ 模式下 4x4 块也保持线性排布，无需 Morton 混淆 */
+        memcpy(t->vram, src, t->size);
+    } else if (use_sz) {
+        static u32 xlut[2048], ylut[2048];
+        build_morton_luts(t->w, t->h, xlut, ylut);
+        u32 w = t->w, h = t->h;
+        if (t->fmt == FMT_P8) {
+            u32 *dst = (u32 *)t->vram;
+            const uint32_t *pal = dev->palette[dev->cur_palette & 0xFF];
+            for (u32 y = 0; y < h; y++) {
+                u32 yb = ylut[y];
+                const u8 *row = src + y * t->pitch;
+                for (u32 x = 0; x < w; x++) {
+                    uint32_t c = pal[row[x]];
+                    dst[xlut[x] | yb] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+                }
+            }
+        } else if (t->fmt == FMT_A8R8G8B8 || t->fmt == FMT_X8R8G8B8) {
+            u32 *dst = (u32 *)t->vram;
+            for (u32 y = 0; y < h; y++) {
+                u32 yb = ylut[y];
+                const u32 *row = (const u32 *)(src + y * t->pitch);
+                for (u32 x = 0; x < w; x++) dst[xlut[x] | yb] = __builtin_bswap32(row[x]);
+            }
+        } else if (fi->bpp == 2) {
+            u16 *dst = (u16 *)t->vram;
+            for (u32 y = 0; y < h; y++) {
+                u32 yb = ylut[y];
+                const u16 *row = (const u16 *)(src + y * t->pitch);
+                for (u32 x = 0; x < w; x++) dst[xlut[x] | yb] = __builtin_bswap16(row[x]);
+            }
+        } else {
+            u8 *dst = (u8 *)t->vram;
+            for (u32 y = 0; y < h; y++) {
+                u32 yb = ylut[y];
+                const u8 *row = src + y * t->pitch;
+                for (u32 x = 0; x < w; x++) dst[xlut[x] | yb] = row[x];
+            }
+        }
+    } else if (t->fmt == FMT_P8) {
         u32 *dst = (u32 *)t->vram;
         const uint32_t *pal = dev->palette[dev->cur_palette & 0xFF];
-        for (u32 i = 0; i < t->w * t->h; i++) dst[i] = pal[src[i]];
+        for (u32 i = 0; i < t->w * t->h; i++) {
+            uint32_t c = pal[src[i]];
+            dst[i] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+        }
     } else if (t->fmt == FMT_A8R8G8B8 || t->fmt == FMT_X8R8G8B8) {
         /* 访客内存为小端 BGRA 字节序，RSX A8R8G8B8 为大端 ARGB 字节序：32-bit bswap32 即可。 */
         const u32 *s32 = (const u32 *)src;
         u32 *d32 = (u32 *)t->vram;
         u32 cnt = t->size / 4;
         for (u32 i = 0; i < cnt; i++) d32[i] = __builtin_bswap32(s32[i]);
-    } else if (!fi->block && fi->bpp == 2) {
+    } else if (fi->bpp == 2) {
         const u16 *s16 = (const u16 *)src;
         u16 *d16 = (u16 *)t->vram;
         u32 cnt = t->size / 2;
         for (u32 i = 0; i < cnt; i++) d16[i] = __builtin_bswap16(s16[i]);
     } else {
-        /* DXT1/DXT3/DXT5 与 8-bit 格式可直接整块拷贝至 GDDR3 显存 */
         memcpy(t->vram, src, t->size);
     }
 }
@@ -481,21 +563,41 @@ METHOD(t_GetSurfaceLevel, 3) {
     uint32_t l = ARG(1);
     if (!t || l >= 14) return D3DERR_INVALIDCALL;
     if (!t->surf[0][l]) {
-        uint32_t s = res_surface(t->w, t->h, t->fmt, t->usage & 1, 0);
-        Ps3Res *sr = res_of(s);
-        sr->parent = t; sr->level = l;
+        uint32_t lw = t->w >> l; if (!lw) lw = 1;
+        uint32_t lh = t->h >> l; if (!lh) lh = 1;
+        Ps3Res *sr;
+        if (l == 0 && !(t->usage & 1)) {
+            /* Level 0 表面直接共享父纹理的影子内存，避免 CopyRects/LockRect 写入孤立副本 */
+            sr = new_res(RES_SURFACE, vt_surf);
+            sr->w = t->w; sr->h = t->h; sr->fmt = t->fmt;
+            sr->pitch = t->pitch; sr->size = t->size; sr->mem = t->mem;
+        } else {
+            uint32_t s = res_surface(lw, lh, t->fmt, t->usage & 1, 0);
+            sr = res_of(s);
+        }
+        sr->parent = t; sr->level = (int)l;
         t->refs++;
-        t->surf[0][l] = s;
+        t->surf[0][l] = sr->obj;
     }
     res_addref(t->surf[0][l]);
     MEM32_W(ARG(2), t->surf[0][l]);
     return 0;
 }
+static uint32_t rect_mem_off(const Ps3Res *r, uint32_t rect_va) {
+    if (!rect_va) return 0;
+    int32_t rx = (int32_t)MEM32(rect_va);
+    int32_t ry = (int32_t)MEM32(rect_va + 4);
+    if (rx < 0) rx = 0;
+    if (ry < 0) ry = 0;
+    const Ps3Fmt *fi = fmt_info(r->fmt);
+    return fi->block ? ((uint32_t)(ry / 4) * r->pitch + (uint32_t)(rx / 4) * (uint32_t)fi->block)
+                     : ((uint32_t)ry * r->pitch + (uint32_t)rx * (uint32_t)fi->bpp);
+}
 METHOD(t_LockRect, 5) {
     Ps3Res *t = RES;
     if (!t) return D3DERR_INVALIDCALL;
     MEM32_W(ARG(2), t->pitch);
-    MEM32_W(ARG(2) + 4, t->mem);
+    MEM32_W(ARG(2) + 4, t->mem + rect_mem_off(t, ARG(3)));
     t->dirty = 1;
     return 0;
 }
@@ -507,7 +609,7 @@ METHOD(c_LockRect, 6) {
     Ps3Res *t = RES;
     if (!t) return D3DERR_INVALIDCALL;
     MEM32_W(ARG(3), t->pitch);
-    MEM32_W(ARG(3) + 4, t->mem);
+    MEM32_W(ARG(3) + 4, t->mem + rect_mem_off(t, ARG(4)));
     t->dirty = 1;
     return 0;
 }
@@ -532,11 +634,16 @@ METHOD(s_LockRect, 4) {
     Ps3Res *s = RES;
     if (!s || !s->mem) return D3DERR_INVALIDCALL;
     MEM32_W(ARG(1), s->pitch);
-    MEM32_W(ARG(1) + 4, s->mem);
+    MEM32_W(ARG(1) + 4, s->mem + rect_mem_off(s, ARG(2)));
     s->dirty = 1;
+    if (s->parent) s->parent->dirty = 1;
     return 0;
 }
-METHOD(s_UnlockRect, 1) { if (RES) RES->dirty = 1; return 0; }
+METHOD(s_UnlockRect, 1) {
+    Ps3Res *s = RES;
+    if (s) { s->dirty = 1; if (s->parent) s->parent->dirty = 1; }
+    return 0;
+}
 
 METHOD(b_Lock, 5) {
     Ps3Res *b = RES;
@@ -681,67 +788,374 @@ static void rsx_set_vp_consts4f(gcmContextData *c, u32 start, u32 count4, const 
 
 static int frame_draws;
 
+static float clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+/* 读取单个 D3D8 顶点属性寄存器 v[0..15] */
+static void read_vs_attr(uint32_t addr, int type, float out[4]) {
+    switch (type & 7) {
+    case 0: /* FLOAT1 */
+        out[0] = MEMF(addr); out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 1: /* FLOAT2 */
+        out[0] = MEMF(addr); out[1] = MEMF(addr + 4); out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 2: /* FLOAT3 */
+        out[0] = MEMF(addr); out[1] = MEMF(addr + 4); out[2] = MEMF(addr + 8); out[3] = 1.0f;
+        break;
+    case 3: /* FLOAT4 */
+        out[0] = MEMF(addr); out[1] = MEMF(addr + 4); out[2] = MEMF(addr + 8); out[3] = MEMF(addr + 12);
+        break;
+    case 4: { /* D3DCOLOR (BGRA 小端 32-bit -> RGBA [0..1]) */
+        uint32_t c = MEM32(addr);
+        out[0] = ((c >> 16) & 0xFF) * (1.0f / 255.0f);
+        out[1] = ((c >> 8) & 0xFF) * (1.0f / 255.0f);
+        out[2] = (c & 0xFF) * (1.0f / 255.0f);
+        out[3] = ((c >> 24) & 0xFF) * (1.0f / 255.0f);
+        break;
+    }
+    case 5: { /* UBYTE4 */
+        uint32_t c = MEM32(addr);
+        out[0] = (float)(c & 0xFF);
+        out[1] = (float)((c >> 8) & 0xFF);
+        out[2] = (float)((c >> 16) & 0xFF);
+        out[3] = (float)((c >> 24) & 0xFF);
+        break;
+    }
+    case 6: /* SHORT2 */
+        out[0] = (float)(int16_t)MEM16(addr);
+        out[1] = (float)(int16_t)MEM16(addr + 2);
+        out[2] = 0.0f; out[3] = 1.0f;
+        break;
+    case 7: /* SHORT4 */
+        out[0] = (float)(int16_t)MEM16(addr);
+        out[1] = (float)(int16_t)MEM16(addr + 2);
+        out[2] = (float)(int16_t)MEM16(addr + 4);
+        out[3] = (float)(int16_t)MEM16(addr + 6);
+        break;
+    }
+}
+
+static inline void vs_read_src(uint32_t tok, const float r[12][4], const float vin[16][4],
+                               const float c[96][4], int a0, float out[4]) {
+    static const float zero4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t type = (tok >> 28) & 7;
+    uint32_t n = tok & 0x7FFu;
+    const float *base = zero4;
+    if (type == 0) base = r[n < 12 ? n : 0];
+    else if (type == 1) base = vin[n < 16 ? n : 0];
+    else if (type == 2) {
+        int idx = ((tok >> 13) & 1) ? (a0 + (int)n) : (int)n;
+        if (idx >= 0 && idx < 96) base = c[idx];
+    }
+    uint32_t sw = (tok >> 16) & 0xFFu;
+    if (sw == 0xE4u) {
+        out[0] = base[0]; out[1] = base[1]; out[2] = base[2]; out[3] = base[3];
+    } else {
+        out[0] = base[sw & 3];
+        out[1] = base[(sw >> 2) & 3];
+        out[2] = base[(sw >> 4) & 3];
+        out[3] = base[(sw >> 6) & 3];
+    }
+    if (((tok >> 24) & 0xFu) == 1u) {
+        out[0] = -out[0]; out[1] = -out[1]; out[2] = -out[2]; out[3] = -out[3];
+    }
+}
+
+/* 在 PPU CPU 上逐顶点执行 D3D8 vs_1_1 字节码（支持全部 3D 动态光照、骨骼蒙皮 a0 与 2D 变换） */
+static void eval_vs_1_1(const Ps3VS *vs, const float vin[16][4], const float c[96][4],
+                        float oPos[4], float oD0[4], float oT0[4]) {
+    float r[12][4];
+    memset(r, 0, sizeof r);
+    oPos[0] = 0.0f; oPos[1] = 0.0f; oPos[2] = 0.0f; oPos[3] = 1.0f;
+    oD0[0] = 1.0f; oD0[1] = 1.0f; oD0[2] = 1.0f; oD0[3] = 1.0f;
+    oT0[0] = 0.0f; oT0[1] = 0.0f; oT0[2] = 0.0f; oT0[3] = 1.0f;
+    int a0 = 0;
+
+    for (int i = 0; i < vs->n_insts; i++) {
+        const Ps3VsInst *ins = &vs->insts[i];
+        float s0[4], s1[4], s2[4], res[4];
+        if (ins->n_prm > 1) vs_read_src(ins->prm[1], r, vin, c, a0, s0);
+        if (ins->n_prm > 2 && (ins->op < 20 || ins->op > 24)) vs_read_src(ins->prm[2], r, vin, c, a0, s1);
+        if (ins->n_prm > 3) vs_read_src(ins->prm[3], r, vin, c, a0, s2);
+
+        switch (ins->op) {
+        case 1: /* mov */
+            res[0] = s0[0]; res[1] = s0[1]; res[2] = s0[2]; res[3] = s0[3];
+            break;
+        case 2: /* add */
+            res[0] = s0[0] + s1[0]; res[1] = s0[1] + s1[1]; res[2] = s0[2] + s1[2]; res[3] = s0[3] + s1[3];
+            break;
+        case 3: /* sub */
+            res[0] = s0[0] - s1[0]; res[1] = s0[1] - s1[1]; res[2] = s0[2] - s1[2]; res[3] = s0[3] - s1[3];
+            break;
+        case 4: /* mad */
+            res[0] = s0[0] * s1[0] + s2[0]; res[1] = s0[1] * s1[1] + s2[1];
+            res[2] = s0[2] * s1[2] + s2[2]; res[3] = s0[3] * s1[3] + s2[3];
+            break;
+        case 5: /* mul */
+            res[0] = s0[0] * s1[0]; res[1] = s0[1] * s1[1]; res[2] = s0[2] * s1[2]; res[3] = s0[3] * s1[3];
+            break;
+        case 6: { /* rcp */
+            float v = (s0[3] == 0.0f) ? 3.0e38f : (1.0f / s0[3]);
+            res[0] = res[1] = res[2] = res[3] = v;
+            break;
+        }
+        case 7: { /* rsq */
+            float a = fabsf(s0[3]);
+            float v = (a == 0.0f) ? 3.0e38f : (1.0f / sqrtf(a));
+            res[0] = res[1] = res[2] = res[3] = v;
+            break;
+        }
+        case 8: { /* dp3 */
+            float d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
+            res[0] = res[1] = res[2] = res[3] = d;
+            break;
+        }
+        case 9: { /* dp4 */
+            float d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2] + s0[3] * s1[3];
+            res[0] = res[1] = res[2] = res[3] = d;
+            break;
+        }
+        case 10: /* min */
+            for (int k = 0; k < 4; k++) res[k] = s0[k] < s1[k] ? s0[k] : s1[k];
+            break;
+        case 11: /* max */
+            for (int k = 0; k < 4; k++) res[k] = s0[k] > s1[k] ? s0[k] : s1[k];
+            break;
+        case 12: /* slt */
+            for (int k = 0; k < 4; k++) res[k] = s0[k] < s1[k] ? 1.0f : 0.0f;
+            break;
+        case 13: /* sge */
+            for (int k = 0; k < 4; k++) res[k] = s0[k] >= s1[k] ? 1.0f : 0.0f;
+            break;
+        case 14: { /* exp */
+            float v = exp2f(s0[3]);
+            res[0] = res[1] = res[2] = res[3] = v;
+            break;
+        }
+        case 15: case 79: { /* log / logp */
+            float a = fabsf(s0[3]);
+            float v = (a == 0.0f) ? -3.0e38f : log2f(a);
+            res[0] = res[1] = res[2] = res[3] = v;
+            break;
+        }
+        case 16: { /* lit */
+            float d = s0[0] > 0.0f ? s0[0] : 0.0f;
+            float p = s0[3] < -127.9961f ? -127.9961f : (s0[3] > 127.9961f ? 127.9961f : s0[3]);
+            res[0] = 1.0f; res[1] = d;
+            res[2] = (s0[0] > 0.0f && s0[1] > 0.0f) ? powf(s0[1], p) : 0.0f;
+            res[3] = 1.0f;
+            break;
+        }
+        case 17: /* dst */
+            res[0] = 1.0f; res[1] = s0[1] * s1[1]; res[2] = s0[2]; res[3] = s1[3];
+            break;
+        case 19: /* frc */
+            for (int k = 0; k < 4; k++) res[k] = s0[k] - floorf(s0[k]);
+            break;
+        case 78: { /* expp */
+            float f = floorf(s0[3]);
+            res[0] = exp2f(f); res[1] = s0[3] - f; res[2] = exp2f(s0[3]); res[3] = 1.0f;
+            break;
+        }
+        case 20: case 21: case 22: case 23: case 24: { /* m4x4, m4x3, m3x4, m3x3, m3x2 */
+            static const int rows[5] = {4, 3, 4, 3, 2};
+            static const int dims[5] = {4, 4, 3, 3, 3};
+            int nr = rows[ins->op - 20], dim = dims[ins->op - 20];
+            uint32_t mtok = ins->prm[2];
+            uint32_t mtype = (mtok >> 28) & 7;
+            int base_idx = (int)(mtok & 0x7FFu) + (((mtok >> 13) & 1) ? a0 : 0);
+            res[0] = res[1] = res[2] = res[3] = 0.0f;
+            for (int row = 0; row < nr; row++) {
+                const float *mv = NULL;
+                int idx = base_idx + row;
+                if (mtype == 2 && idx >= 0 && idx < 96) mv = c[idx];
+                else if (mtype == 0 && idx >= 0 && idx < 12) mv = r[idx];
+                if (mv) {
+                    float d = s0[0] * mv[0] + s0[1] * mv[1] + s0[2] * mv[2];
+                    if (dim == 4) d += s0[3] * mv[3];
+                    res[row] = d;
+                }
+            }
+            break;
+        }
+        default:
+            continue;
+        }
+
+        uint32_t dtok = ins->prm[0];
+        uint32_t dtype = (dtok >> 28) & 7;
+        uint32_t dn = dtok & 0x7FFu;
+        uint32_t mask = (dtok >> 16) & 0xFu;
+        if (!mask) mask = 0xFu;
+        if (dtype == 3) {
+            a0 = (int)floorf(res[0]);
+        } else {
+            float *dst = NULL;
+            if (dtype == 0 && dn < 12) dst = r[dn];
+            else if (dtype == 4 && dn == 0) dst = oPos;
+            else if (dtype == 5 && dn == 0) dst = oD0;
+            else if (dtype == 6 && dn == 0) dst = oT0;
+            if (dst) {
+                if (mask & 1) dst[0] = res[0];
+                if (mask & 2) dst[1] = res[1];
+                if (mask & 4) dst[2] = res[2];
+                if (mask & 8) dst[3] = res[3];
+            }
+        }
+    }
+}
+
+static u32 gcm_remap_for_fmt(uint32_t fmt) {
+    u32 t_r = GCM_TEXTURE_REMAP_TYPE_REMAP, c_r = GCM_TEXTURE_REMAP_COLOR_R;
+    u32 t_g = GCM_TEXTURE_REMAP_TYPE_REMAP, c_g = GCM_TEXTURE_REMAP_COLOR_G;
+    u32 t_b = GCM_TEXTURE_REMAP_TYPE_REMAP, c_b = GCM_TEXTURE_REMAP_COLOR_B;
+    u32 t_a = GCM_TEXTURE_REMAP_TYPE_REMAP, c_a = GCM_TEXTURE_REMAP_COLOR_A;
+    switch (fmt) {
+    case FMT_X8R8G8B8: case FMT_X1R5G5B5: case FMT_X4R4G4B4:
+        t_a = GCM_TEXTURE_REMAP_TYPE_ONE;
+        break;
+    case FMT_L8:
+        c_r = c_g = c_b = GCM_TEXTURE_REMAP_COLOR_B;
+        t_a = GCM_TEXTURE_REMAP_TYPE_ONE;
+        break;
+    case FMT_A8:
+        t_r = t_g = t_b = GCM_TEXTURE_REMAP_TYPE_ZERO;
+        c_a = GCM_TEXTURE_REMAP_COLOR_B;
+        break;
+    case FMT_A8L8:
+        c_r = c_g = c_b = GCM_TEXTURE_REMAP_COLOR_B;
+        c_a = GCM_TEXTURE_REMAP_COLOR_G;
+        break;
+    default:
+        break;
+    }
+    return ((t_b << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) | (t_g << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+            (t_r << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) | (t_a << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+            (c_b << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) | (c_g << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+            (c_r << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) | (c_a << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
+}
+
 static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, uint32_t stride,
-                            uint32_t idx_va, int idx_32, uint32_t n_prims) {
+                            uint32_t idx_va, int idx_32, uint32_t n_prims, uint32_t base_vtx) {
     if (!n_verts || !n_prims || !stream_va) return;
     frame_draws++;
     static int dlog;
     if (dlog < 5) { rt_log("rsx_draw pt=%u nv=%u np=%u", pt, n_verts, n_prims); dlog++; }
 
-    /* 判断是否为 FVF_XYZRHW (0x04) 或自定义顶点声明/着色器 */
     Ps3VS *vs = vs_of(dev->vs);
     uint32_t fvf = dev->vs < 0xF0000000u ? dev->vs : 0;
     int rhw = fvf ? ((fvf & 0x0E) == 0x04) : (vs && !vs->has_func && vs->pos_type == 3);
-    int has_normal = (fvf & 0x10) != 0;
-    int has_diffuse = fvf ? ((fvf & 0x40) != 0) : (vs && vs->diff_off >= 0);
-    int has_spec = (fvf & 0x80) != 0;
-    int n_tex = fvf ? ((fvf >> 8) & 0xF) : (vs && vs->tex_off >= 0 ? 1 : 0);
 
-    uint32_t pos_off = vs ? (uint32_t)vs->pos_off : 0;
-    uint32_t pos_sz = rhw ? 16 : 12;
-    uint32_t diff_off = vs ? (uint32_t)(vs->diff_off >= 0 ? vs->diff_off : 0) : (pos_sz + (has_normal ? 12 : 0));
-    uint32_t tex_off = vs ? (uint32_t)(vs->tex_off >= 0 ? vs->tex_off : 0) : (diff_off + (has_diffuse ? 4 : 0) + (has_spec ? 4 : 0));
+    uint32_t cop = dev->tss[0][1];    /* D3DTSS_COLOROP: 1=DISABLE, 2=SELECTARG1, 3=SELECTARG2, 4=MOD, 5=MOD2X, 6=MOD4X */
+    uint32_t carg1 = dev->tss[0][2] & 0xFu;
+    uint32_t carg2 = dev->tss[0][3] & 0xFu;
+    uint32_t aop = dev->tss[0][4];    /* D3DTSS_ALPHAOP */
+    uint32_t aarg1 = dev->tss[0][5] & 0xFu;
+    uint32_t aarg2 = dev->tss[0][6] & 0xFu;
+    uint32_t tf = dev->rs[60];        /* D3DRS_TEXTUREFACTOR */
+    float tf_r = ((tf >> 16) & 0xFF) * (1.0f / 255.0f);
+    float tf_g = ((tf >> 8) & 0xFF) * (1.0f / 255.0f);
+    float tf_b = (tf & 0xFF) * (1.0f / 255.0f);
+    float tf_a = ((tf >> 24) & 0xFF) * (1.0f / 255.0f);
 
-    uint32_t cop = dev->tss[0][1];  /* D3DTSS_COLOROP: 2=SELECTARG1, 4=MODULATE, 5=MODULATE2X, 6=MODULATE4X */
-    uint32_t aop = dev->tss[0][4];  /* D3DTSS_ALPHAOP */
-    float cscale = (cop == 5) ? 2.0f : (cop == 6) ? 4.0f : 1.0f;
+    /* 判断阶段 0 是否需要采样纹理、以及顶点颜色如何映射到 sh4_fp (tex * vtx_color) */
+    int use_tex = (dev->ps != 0) ||
+                  (cop != 1 && !((cop == 2 && carg1 != 2) || (cop == 3 && carg2 != 2)));
+    int col_tex_only = (!dev->ps) && ((cop == 2 && carg1 == 2) || (cop == 3 && carg2 == 2));
+    int col_tfactor = (!dev->ps) && (((cop == 2) && carg1 == 3) || ((cop == 3) && carg2 == 3) ||
+                                     ((cop >= 4 && cop <= 6) && (carg1 == 3 || carg2 == 3)));
+    int alp_tex_only = (!dev->ps) && ((aop == 2 && aarg1 == 2) || (aop == 3 && aarg2 == 2));
+    int alp_tfactor = (!dev->ps) && (((aop == 2) && aarg1 == 3) || ((aop == 3) && aarg2 == 3) ||
+                                     ((aop >= 4 && aop <= 6) && (aarg1 == 3 || aarg2 == 3)));
 
     u32 vbuf_off = 0;
     Ps3Vtx *vout = rsx_scratch_alloc(n_verts * sizeof(Ps3Vtx), &vbuf_off);
-    for (uint32_t i = 0; i < n_verts; i++) {
-        uint32_t s = stream_va + i * stride;
-        vout[i].x = MEMF(s + pos_off);
-        vout[i].y = MEMF(s + pos_off + 4);
-        vout[i].z = MEMF(s + pos_off + 8);
-        float vw = (vs && vs->pos_type == 3 && pos_off + 16 <= stride) ? MEMF(s + pos_off + 12) : 1.0f;
-        if (vs && vs->uses_rcp && vw != 0.0f) {
-            vout[i].x /= vw;
-            vout[i].y /= vw;
-            vout[i].z /= vw;
+
+    if (vs && vs->has_func) {
+        /* 合并顶点声明内嵌常量（D3DVSD_CONST）到设备常量槽 */
+        for (int k = 0; k < 96; k++)
+            if (vs->const_set[k]) memcpy(dev->vsc[k], vs->consts[k], 16);
+
+        /* 预先解析各流基址与步长，支持多流输入 */
+        uint32_t st_base[16], st_stride[16];
+        st_base[0] = stream_va;
+        st_stride[0] = stride;
+        for (int s = 1; s < 16; s++) {
+            Ps3Res *vb = res_of(dev->stream[s]);
+            st_base[s] = vb ? (vb->mem + base_vtx * dev->stride[s]) : 0;
+            st_stride[s] = dev->stride[s];
         }
-        vout[i].w = 1.0f;
-        if (has_diffuse && diff_off + 4 <= stride) {
-            uint32_t c = MEM32(s + diff_off);
-            vout[i].a = ((c >> 24) & 0xFF) / 255.0f;
-            vout[i].r = ((c >> 16) & 0xFF) / 255.0f;
-            vout[i].g = ((c >> 8) & 0xFF) / 255.0f;
-            vout[i].b = (c & 0xFF) / 255.0f;
-        } else {
-            vout[i].r = vout[i].g = vout[i].b = vout[i].a = 1.0f;
+
+        for (uint32_t i = 0; i < n_verts; i++) {
+            float vin[16][4];
+            for (int reg = 0; reg < 16; reg++) {
+                int st = vs->in[reg].stream;
+                if (st >= 0 && st < 16 && st_base[st]) {
+                    read_vs_attr(st_base[st] + i * st_stride[st] + (uint32_t)vs->in[reg].off,
+                                 vs->in[reg].type, vin[reg]);
+                } else {
+                    vin[reg][0] = 0.0f; vin[reg][1] = 0.0f; vin[reg][2] = 0.0f; vin[reg][3] = 1.0f;
+                }
+            }
+            float oPos[4], oD0[4], oT0[4];
+            eval_vs_1_1(vs, vin, dev->vsc, oPos, oD0, oT0);
+            vout[i].x = oPos[0]; vout[i].y = oPos[1]; vout[i].z = oPos[2]; vout[i].w = oPos[3];
+            vout[i].r = col_tex_only ? 1.0f : (col_tfactor ? tf_r : clamp01(oD0[0]));
+            vout[i].g = col_tex_only ? 1.0f : (col_tfactor ? tf_g : clamp01(oD0[1]));
+            vout[i].b = col_tex_only ? 1.0f : (col_tfactor ? tf_b : clamp01(oD0[2]));
+            vout[i].a = alp_tex_only ? 1.0f : (alp_tfactor ? tf_a : clamp01(oD0[3]));
+            vout[i].u = oT0[0];
+            vout[i].v = oT0[1];
+            vout[i].s = 0.0f;
+            vout[i].t = 1.0f;
         }
-        if ((n_tex > 0 || !fvf) && tex_off + 8 <= stride) {
-            vout[i].u = MEMF(s + tex_off);
-            vout[i].v = MEMF(s + tex_off + 4);
-        } else {
-            vout[i].u = 0.0f;
-            vout[i].v = 0.0f;
+    } else {
+        int has_normal = (fvf & 0x10) != 0;
+        int has_diffuse = fvf ? ((fvf & 0x40) != 0) : (vs && vs->diff_off >= 0);
+        int has_spec = (fvf & 0x80) != 0;
+        int n_tex = fvf ? ((fvf >> 8) & 0xF) : (vs && vs->tex_off >= 0 ? 1 : 0);
+
+        uint32_t pos_off = vs ? (uint32_t)vs->pos_off : 0;
+        uint32_t pos_sz = rhw ? 16 : 12;
+        uint32_t diff_off = vs ? (uint32_t)(vs->diff_off >= 0 ? vs->diff_off : 0) : (pos_sz + (has_normal ? 12 : 0));
+        uint32_t tex_off = vs ? (uint32_t)(vs->tex_off >= 0 ? vs->tex_off : 0) : (diff_off + (has_diffuse ? 4 : 0) + (has_spec ? 4 : 0));
+
+        for (uint32_t i = 0; i < n_verts; i++) {
+            uint32_t s = stream_va + i * stride;
+            vout[i].x = MEMF(s + pos_off);
+            vout[i].y = MEMF(s + pos_off + 4);
+            vout[i].z = MEMF(s + pos_off + 8);
+            vout[i].w = 1.0f;
+            float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
+            if (has_diffuse && diff_off + 4 <= stride) {
+                uint32_t c = MEM32(s + diff_off);
+                a = ((c >> 24) & 0xFF) * (1.0f / 255.0f);
+                r = ((c >> 16) & 0xFF) * (1.0f / 255.0f);
+                g = ((c >> 8) & 0xFF) * (1.0f / 255.0f);
+                b = (c & 0xFF) * (1.0f / 255.0f);
+            }
+            vout[i].r = col_tex_only ? 1.0f : (col_tfactor ? tf_r : r);
+            vout[i].g = col_tex_only ? 1.0f : (col_tfactor ? tf_g : g);
+            vout[i].b = col_tex_only ? 1.0f : (col_tfactor ? tf_b : b);
+            vout[i].a = alp_tex_only ? 1.0f : (alp_tfactor ? tf_a : a);
+            if ((n_tex > 0 || !fvf) && tex_off + 8 <= stride) {
+                vout[i].u = MEMF(s + tex_off);
+                vout[i].v = MEMF(s + tex_off + 4);
+            } else {
+                vout[i].u = 0.0f;
+                vout[i].v = 0.0f;
+            }
+            vout[i].s = 0.0f;
+            vout[i].t = 1.0f;
         }
-        vout[i].s = 0.0f;
-        vout[i].t = 1.0f;
     }
 
     float mvp[16], mv[16], mvp_t[16];
-    if (rhw) {
+    if (vs && vs->has_func) {
+        /* 顶点着色器已将 oPos 变换到裁剪空间，GPU 顶点程序使用单位矩阵直通 */
+        mat_ident(mvp_t);
+    } else if (rhw) {
         float w = dev->vp_w > 0 ? dev->vp_w : (float)dev->bb_w;
         float h = dev->vp_h > 0 ? dev->vp_h : (float)dev->bb_h;
         memset(mvp, 0, sizeof mvp);
@@ -750,20 +1164,6 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         mvp[10] = 1.0f;
         mvp[15] = 1.0f;
         memcpy(mvp_t, mvp, 64);
-    } else if (vs && vs->has_func) {
-        if (vs->uses_c7) {
-            /* 3D vs_1_1 着色器：MVP 矩阵存放在 c[7..10]，负 w 顶点由硬件裁剪 */
-            memcpy(mvp_t, dev->vsc[7], 64);
-        } else {
-            /* 2D vs_1_1 着色器：oPos = v0 * scale + bias (c[94]/c[95] 或 c[2]/c[3]) */
-            const float *sc = vs->uses_c94 ? dev->vsc[94] : dev->vsc[2];
-            const float *bi = vs->uses_c94 ? dev->vsc[95] : dev->vsc[3];
-            memset(mvp_t, 0, 64);
-            mvp_t[0] = sc[0];  mvp_t[3]  = bi[0];
-            mvp_t[5] = sc[1];  mvp_t[7]  = bi[1];
-            mvp_t[10] = sc[2]; mvp_t[11] = bi[2];
-            mvp_t[15] = 1.0f;
-        }
     } else {
         mat_mul(mv, dev->world[0], dev->view);
         mat_mul(mvp, mv, dev->proj);
@@ -777,7 +1177,13 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxSetScissor(gcm_ctx, 0, 0, cur_rt_w, cur_rt_h);
 
     rsxSetColorMask(gcm_ctx, GCM_COLOR_MASK_A | GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B);
-    rsxSetAlphaTestEnable(gcm_ctx, GCM_FALSE);
+    if (dev->rs[15]) {  /* D3DRS_ALPHATESTENABLE */
+        u32 afn = (dev->rs[25] >= 1 && dev->rs[25] <= 8) ? (0x0200u + dev->rs[25] - 1) : GCM_ALWAYS;
+        rsxSetAlphaTestEnable(gcm_ctx, GCM_TRUE);
+        rsxSetAlphaFunc(gcm_ctx, afn, dev->rs[24] & 0xFF);
+    } else {
+        rsxSetAlphaTestEnable(gcm_ctx, GCM_FALSE);
+    }
     rsxSetStencilTestEnable(gcm_ctx, GCM_FALSE);
     rsxSetDepthTestEnable(gcm_ctx, dev->rs[7] ? GCM_TRUE : GCM_FALSE);
     rsxSetDepthWriteEnable(gcm_ctx, dev->rs[14] ? GCM_TRUE : GCM_FALSE);
@@ -794,9 +1200,6 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxSetUserClipPlaneControl(gcm_ctx, 0, 0, 0, 0, 0, 0);
     rsxSetShadeModel(gcm_ctx, GCM_SHADE_MODEL_SMOOTH);
 
-    /* 保留基础帧统计，关闭高频逐次绘制刷屏 */
-    (void)0;
-
     if (dev->rs[27]) {  /* D3DRS_ALPHABLENDENABLE */
         rsxSetBlendEnable(gcm_ctx, GCM_TRUE);
         u16 sb = gcm_blend(dev->rs[19]), db = gcm_blend(dev->rs[20]);
@@ -806,7 +1209,7 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         rsxSetBlendEnable(gcm_ctx, GCM_FALSE);
     }
 
-    Ps3Res *tex = res_of(dev->tex[0]);
+    Ps3Res *tex = use_tex ? res_of(dev->tex[0]) : NULL;
     if (tex && tex->kind == RES_TEXTURE) tex_upload_if_dirty(tex);
     int has_tex = (tex && tex->vram) ? 1 : 0;
     {
@@ -816,14 +1219,7 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         gt.mipmap = 1;
         gt.dimension = GCM_TEXTURE_DIMS_2D;
         gt.cubemap = GCM_FALSE;
-        gt.remap = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
-                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
-                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
-                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
-                    (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
-                    (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
-                    (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
-                    (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
+        gt.remap = has_tex ? gcm_remap_for_fmt(tex->fmt) : gcm_remap_for_fmt(FMT_A8R8G8B8);
         gt.width = has_tex ? tex->w : 1;
         gt.height = has_tex ? tex->h : 1;
         gt.depth = 1;
@@ -834,28 +1230,28 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         rsxLoadTexture(gcm_ctx, 0, &gt);
         rsxTextureControl(gcm_ctx, 0, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
         rsxTextureFilter(gcm_ctx, 0, 0, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
-        u8 wrap_u = (dev->tss[0][13] == 3) ? GCM_TEXTURE_CLAMP_TO_EDGE :
+        int is_lin = (gt.format & GCM_TEXTURE_FORMAT_LIN) != 0;
+        u8 wrap_u = (is_lin || dev->tss[0][13] == 3) ? GCM_TEXTURE_CLAMP_TO_EDGE :
                     (dev->tss[0][13] == 2) ? GCM_TEXTURE_MIRRORED_REPEAT : GCM_TEXTURE_REPEAT;
-        u8 wrap_v = (dev->tss[0][14] == 3) ? GCM_TEXTURE_CLAMP_TO_EDGE :
+        u8 wrap_v = (is_lin || dev->tss[0][14] == 3) ? GCM_TEXTURE_CLAMP_TO_EDGE :
                     (dev->tss[0][14] == 2) ? GCM_TEXTURE_MIRRORED_REPEAT : GCM_TEXTURE_REPEAT;
         rsxTextureWrapMode(gcm_ctx, 0, wrap_u, wrap_v, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
     }
 
     static int log_3d_cnt = -1;
     if (log_3d_cnt < 0 && dev->vs == 0xF0000005u) log_3d_cnt = 0;
-    if (dlog < 10 || (log_3d_cnt >= 0 && log_3d_cnt < 36) || rt_frame == 2400) {
-        if (log_3d_cnt >= 0 && log_3d_cnt < 36) log_3d_cnt++;
-        float cx = mvp_t[0]*vout[0].x + mvp_t[1]*vout[0].y + mvp_t[2]*vout[0].z + mvp_t[3];
-        float cy = mvp_t[4]*vout[0].x + mvp_t[5]*vout[0].y + mvp_t[6]*vout[0].z + mvp_t[7];
-        float cz = mvp_t[8]*vout[0].x + mvp_t[9]*vout[0].y + mvp_t[10]*vout[0].z + mvp_t[11];
-        float cw = mvp_t[12]*vout[0].x + mvp_t[13]*vout[0].y + mvp_t[14]*vout[0].z + mvp_t[15];
+    if (dlog < 10 || (log_3d_cnt >= 0 && log_3d_cnt < 24)) {
+        if (log_3d_cnt >= 0 && log_3d_cnt < 24) log_3d_cnt++;
+        float cx = mvp_t[0]*vout[0].x + mvp_t[1]*vout[0].y + mvp_t[2]*vout[0].z + mvp_t[3]*vout[0].w;
+        float cy = mvp_t[4]*vout[0].x + mvp_t[5]*vout[0].y + mvp_t[6]*vout[0].z + mvp_t[7]*vout[0].w;
+        float cz = mvp_t[8]*vout[0].x + mvp_t[9]*vout[0].y + mvp_t[10]*vout[0].z + mvp_t[11]*vout[0].w;
+        float cw = mvp_t[12]*vout[0].x + mvp_t[13]*vout[0].y + mvp_t[14]*vout[0].z + mvp_t[15]*vout[0].w;
         float iw = (cw != 0.0f) ? (1.0f / cw) : 0.0f;
-        rt_log("3d[%d f=%d] rt=%X vs=%08X nv=%u tex=%X(fmt=%x) cop=%u(%u,%u) aop=%u(%u) bl=%u(%u,%u) z=%u(fn=%u,w=%u) rgba=(%.2f,%.2f,%.2f,%.2f) sc=%.1f ndc=(%.2f,%.2f,%.2f w=%.0f)",
+        rt_log("3d[%d f=%d] rt=%X vs=%08X nv=%u tex=%X(fmt=%x) cop=%u(%u,%u) aop=%u(%u) bl=%u(%u,%u) rgba=(%.2f,%.2f,%.2f,%.2f) ndc=(%.2f,%.2f,%.2f w=%.0f)",
                log_3d_cnt, rt_frame, dev->rt, dev->vs, n_verts,
-               dev->tex[0], tex ? tex->fmt : 0, cop, dev->tss[0][2], dev->tss[0][3], aop, dev->tss[0][5],
-               dev->rs[27], dev->rs[19], dev->rs[20], dev->rs[7], dev->rs[23], dev->rs[14],
-               vout[0].r, vout[0].g, vout[0].b, vout[0].a, cscale, cx*iw, cy*iw, cz*iw, cw);
-        if (log_3d_cnt == 36) rt_log("dumped_3d_done");
+               dev->tex[0], tex ? tex->fmt : 0, cop, carg1, carg2, aop, aarg1,
+               dev->rs[27], dev->rs[19], dev->rs[20],
+               vout[0].r, vout[0].g, vout[0].b, vout[0].a, cx*iw, cy*iw, cz*iw, cw);
         dlog++;
     }
 
@@ -863,8 +1259,8 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxLoadVertexProgram(gcm_ctx, vp, vp_ucode);
     rsxSetVertexAttribOutputMask(gcm_ctx, vp->output_mask);
     rsx_set_vp_consts4f(gcm_ctx, 0, 4, mvp_t);
-    const rsxFragmentProgram *use_fp = (cop == 5) ? fp2x : (cop == 6) ? fp4x : fp;
-    u32 use_fp_off = (cop == 5) ? fp2x_off : (cop == 6) ? fp4x_off : fp_off;
+    const rsxFragmentProgram *use_fp = (!dev->ps && cop == 5) ? fp2x : (!dev->ps && cop == 6) ? fp4x : fp;
+    u32 use_fp_off = (!dev->ps && cop == 5) ? fp2x_off : (!dev->ps && cop == 6) ? fp4x_off : fp_off;
     rsxLoadFragmentProgramLocation(gcm_ctx, use_fp, use_fp_off, GCM_LOCATION_RSX);
 
     rsxBindVertexArrayAttrib(gcm_ctx, 0, 0, vbuf_off, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
@@ -1055,7 +1451,7 @@ METHOD(dev_SetGammaRamp, 3) {
         gamma_ramp[2][i] = MEM16(p + 1024 + i * 2);
     }
     int mid = (int)(gamma_ramp[0][128] >> 8);
-    float boost = 0.45f + (mid - 128) / 48.0f;
+    float boost = (mid - 128) / 64.0f;
     if (boost < 0.0f) boost = 0.0f;
     if (boost > 1.0f) boost = 1.0f;
     gamma_boost = boost;
@@ -1324,7 +1720,7 @@ METHOD(dev_GetCurrentTexturePalette, 2) { MEM32_W(ARG(1), dev->cur_palette); ret
 METHOD(dev_DrawPrimitive, 4) {
     Ps3Res *vb = res_of(dev->stream[0]);
     if (!vb || !dev->stride[0]) return 0;
-    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(3)), vb->mem + ARG(2) * dev->stride[0], dev->stride[0], 0, 0, ARG(3));
+    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(3)), vb->mem + ARG(2) * dev->stride[0], dev->stride[0], 0, 0, ARG(3), ARG(2));
     return 0;
 }
 METHOD(dev_DrawIndexedPrimitive, 6) {
@@ -1333,22 +1729,29 @@ METHOD(dev_DrawIndexedPrimitive, 6) {
     int idx32 = (ib->fmt == FMT_INDEX32);
     /* 索引缓冲区中的索引相对于 base_vertex，需包含 MinIndex (ARG(2)) 之前的顶点槽位 */
     rsx_draw_common(ARG(1), ARG(2) + ARG(3), vb->mem + dev->base_vertex * dev->stride[0], dev->stride[0],
-                    ib->mem + ARG(4) * (idx32 ? 4 : 2), idx32, ARG(5));
+                    ib->mem + ARG(4) * (idx32 ? 4 : 2), idx32, ARG(5), dev->base_vertex);
     return 0;
 }
 METHOD(dev_DrawPrimitiveUP, 5) {
-    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(2)), ARG(3), ARG(4), 0, 0, ARG(2));
+    rsx_draw_common(ARG(1), prim_verts(ARG(1), ARG(2)), ARG(3), ARG(4), 0, 0, ARG(2), 0);
     return 0;
 }
 METHOD(dev_DrawIndexedPrimitiveUP, 9) {
-    int idx32 = (ARG(5) == FMT_INDEX32);
-    rsx_draw_common(ARG(1), ARG(3), ARG(6), ARG(7), ARG(4), idx32, ARG(2));
+    int idx32 = (ARG(6) == FMT_INDEX32);
+    rsx_draw_common(ARG(1), ARG(2) + ARG(3), ARG(7), ARG(8), ARG(5), idx32, ARG(4), 0);
     return 0;
 }
 
 METHOD(dev_CreateVertexShader, 5) {
     uint32_t decl = ARG(1), func = ARG(2);
-    for (int i = 0; i < 256; i++) {
+    static const int8_t n_params[90] = {
+        [0] = 0, [1] = 2, [2] = 3, [3] = 3, [4] = 4, [5] = 3, [6] = 2, [7] = 2, [8] = 3, [9] = 3, [10] = 3, [11] = 3,
+        [12] = 3, [13] = 3, [14] = 2, [15] = 2, [16] = 2, [17] = 3, [18] = 4, [19] = 2, [20] = 3, [21] = 3, [22] = 3,
+        [23] = 3, [24] = 3, [64] = 1, [65] = 1, [66] = 1, [67] = 2, [68] = 2, [69] = 2, [70] = 2, [71] = 2, [72] = 2,
+        [73] = 2, [74] = 2, [75] = 2, [76] = 3, [77] = 2, [78] = 2, [79] = 2, [80] = 4, [81] = 5, [82] = 2, [83] = 2,
+        [84] = 2, [85] = 2, [86] = 2, [87] = 1, [88] = 4, [89] = 3,
+    };
+    for (int i = 0; i < 1024; i++) {
         if (!vs_table[i].used) {
             Ps3VS *v = &vs_table[i];
             memset(v, 0, sizeof *v);
@@ -1356,43 +1759,56 @@ METHOD(dev_CreateVertexShader, 5) {
             v->has_func = (func != 0);
             v->diff_off = -1;
             v->tex_off = -1;
+            for (int r = 0; r < 16; r++) v->in[r].stream = -1;
             static const int tsize[8] = {4, 8, 12, 16, 4, 4, 4, 8};
-            int off = 0;
+            int stream = 0, off = 0;
             for (uint32_t p = decl; p; p += 4) {
                 uint32_t t = MEM32(p), kind = t >> 29;
                 if (t == 0xFFFFFFFFu) break;
-                if (kind == 1) { off = 0; }
+                if (kind == 1) { stream = (int)(t & 0xFu); off = 0; }
                 else if (kind == 2) {
                     if (t & (1u << 28)) off += 4 * ((t >> 16) & 0xF);
                     else {
                         uint32_t type = (t >> 16) & 0xF, reg = t & 0x1F;
+                        if (reg < 16) v->in[reg] = (Ps3VsIn){stream, off, (int)type};
                         if (reg == 0) { v->pos_off = off; v->pos_type = (int)type; }
                         else if (reg == 5 || (type == 4 && v->diff_off < 0)) { v->diff_off = off; }
                         else if ((reg == 7 || type == 1) && v->tex_off < 0) { v->tex_off = off; }
                         off += tsize[type & 7];
                     }
                 } else if (kind == 4) {
-                    uint32_t n = (t >> 25) & 0xF;
+                    uint32_t n = (t >> 25) & 0xF, addr = t & 0x7Fu;
+                    for (uint32_t j = 0; j < n * 4 && addr + j / 4 < 96; j++) {
+                        v->consts[addr + j / 4][j % 4] = MEMF(p + 4 + 4 * j);
+                        v->const_set[addr + j / 4] = 1;
+                    }
                     p += 16 * n;
                 }
             }
             if (func) {
-                for (uint32_t p = func + 4; ; p += 4) {
-                    uint32_t t = MEM32(p);
+                int cap = 0;
+                for (uint32_t p = func + 4; ; ) {
+                    uint32_t t = MEM32(p), op = t & 0xFFFFu;
                     if (t == 0x0000FFFFu) break;
-                    if ((t & 0xFFFFu) == 0xFFFEu) { p += 4 * ((t >> 16) & 0x7FFFu); continue; }
-                    if ((t & 0xFFFFu) == 0x0006u) v->uses_rcp = 1;  /* rcp 指令：需要除以 v0.w */
-                    if (((t >> 28) & 7) == 2) {
-                        uint32_t reg = t & 0x7FFu;
-                        if (reg == 94) v->uses_c94 = 1;
-                        if (reg == 7)  v->uses_c7 = 1;
+                    if (op == 0xFFFEu) { p += 4 + 4 * ((t >> 16) & 0x7FFFu); continue; }
+                    if (op >= 90 || (op && !n_params[op])) break;
+                    int np = n_params[op];
+                    if (op && np <= 4) {
+                        if (v->n_insts == cap) {
+                            cap = cap ? cap * 2 : 32;
+                            v->insts = realloc(v->insts, (size_t)cap * sizeof *v->insts);
+                        }
+                        Ps3VsInst ins = {(uint8_t)op, (uint8_t)np, {0, 0, 0, 0}};
+                        for (int k = 0; k < np; k++) ins.prm[k] = MEM32(p + 4 + 4 * (uint32_t)k);
+                        v->insts[v->n_insts++] = ins;
                     }
+                    p += 4 + 4 * (uint32_t)np;
                 }
             }
             static int vslog;
             if (vslog < 10) {
-                rt_log("CreateVS[%d] id=%08X func=%08X pos=(%d,t%d) diff=%d tex=%d c94=%d c7=%d rcp=%d",
-                       vslog, VS_BASE + i, func, v->pos_off, v->pos_type, v->diff_off, v->tex_off, v->uses_c94, v->uses_c7, v->uses_rcp);
+                rt_log("CreateVS[%d] id=%08X func=%08X insts=%d pos=(%d,t%d) diff=%d tex=%d",
+                       vslog, VS_BASE + i, func, v->n_insts, v->pos_off, v->pos_type, v->diff_off, v->tex_off);
                 vslog++;
             }
             MEM32_W(ARG(3), VS_BASE + i);
@@ -1407,7 +1823,7 @@ METHOD(dev_GetVertexShader, 2) { MEM32_W(ARG(1), dev->vs); return 0; }
 static uint32_t ps_seq = 1;
 METHOD(dev_DeleteVertexShader, 2) {
     Ps3VS *v = vs_of(ARG(1));
-    if (v) v->used = 0;
+    if (v) { free(v->insts); v->insts = NULL; v->n_insts = 0; v->used = 0; }
     return 0;
 }
 METHOD(dev_SetVertexShaderConstant, 4) {
@@ -1491,8 +1907,8 @@ METHOD(dev_CopyRects, 6) {
             int32_t sy0 = prects ? (int32_t)MEM32(prects + i * 16 + 4) : 0;
             int32_t sx1 = prects ? (int32_t)MEM32(prects + i * 16 + 8) : (int32_t)src->w;
             int32_t sy1 = prects ? (int32_t)MEM32(prects + i * 16 + 12) : (int32_t)src->h;
-            int32_t dx0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 0) : 0;
-            int32_t dy0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 4) : 0;
+            int32_t dx0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 0) : sx0;
+            int32_t dy0 = ppts ? (int32_t)MEM32(ppts + i * 8 + 4) : sy0;
             if (sx0 < 0) { dx0 -= sx0; sx0 = 0; }
             if (sy0 < 0) { dy0 -= sy0; sy0 = 0; }
             if (dx0 < 0) { sx0 -= dx0; dx0 = 0; }
@@ -1508,7 +1924,7 @@ METHOD(dev_CopyRects, 6) {
             if (fi->block) {
                 int32_t bx0 = sx0 / 4, by0 = sy0 / 4, dbx0 = dx0 / 4, dby0 = dy0 / 4;
                 int32_t bw = (rw + 3) / 4, bh = (rh + 3) / 4;
-                u32 bsz = fi->bpp;
+                u32 bsz = fi->block;
                 for (int32_t y = 0; y < bh; y++)
                     memcpy(dp + (dby0 + y) * dst->pitch + dbx0 * bsz,
                            sp + (by0 + y) * src->pitch + bx0 * bsz, (size_t)bw * bsz);

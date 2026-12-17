@@ -2,5 +2,5 @@
 TEMP R0;
 TEX R0, fragment.texcoord[0], texture[0], 2D;
 MUL R0, R0, fragment.color;
-ADD result.color, R0, R0;
+MUL result.color, R0, {2.0, 2.0, 2.0, 1.0};
 END
