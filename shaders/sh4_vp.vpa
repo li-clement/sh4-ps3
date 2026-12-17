@@ -10,5 +10,4 @@ DP4 R0.w, c[3], v[0];
 MOV o[HPOS], R0;
 MOV o[COL0], v[3];
 MOV o[TEX0], v[8];
-MOV o[TEX1], v[9];
 END

@@ -689,6 +689,8 @@ static int has_save(const char *s) {
 }
 
 static uint32_t open_file(const char *guest, uint32_t access, uint32_t disposition) {
+    if (guest && (strstr(guest, ".pac") || strstr(guest, "movie") || strstr(guest, "demo")))
+        rt_log("[DEBUG-9f1] open \"%s\"", guest);
     char path[512];
     rt_path(guest, path, sizeof path);
     int write = (access & 0x40000000u) != 0;  /* GENERIC_WRITE */
@@ -709,6 +711,7 @@ static uint32_t open_file(const char *guest, uint32_t access, uint32_t dispositi
     }
     if (exists && S_ISDIR(st.st_mode)) { last_error = 5; return INVALID_HANDLE; }
     FILE *f = fopen(path, mode);
+    if (!f) rt_log("open FAILED: %s -> %s (mode=%s)", guest, path, mode);
     if (rt_trace) rt_log("  open %s -> %s %s", guest, path, f ? "ok" : "FAILED");
     if (has_save(guest)) rt_log("save: open %s access %08X disposition %u -> %s", guest, access, disposition, f ? "ok" : "FAILED");
     if (!f) { last_error = ERROR_FILE_NOT_FOUND; return INVALID_HANDLE; }

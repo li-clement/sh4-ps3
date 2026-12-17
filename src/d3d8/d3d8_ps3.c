@@ -14,6 +14,10 @@ extern const u8 sh4_vp_vpo[];
 extern const u32 sh4_vp_vpo_size;
 extern const u8 sh4_fp_fpo[];
 extern const u32 sh4_fp_fpo_size;
+extern const u8 sh4_fp2x_fpo[];
+extern const u32 sh4_fp2x_fpo_size;
+extern const u8 sh4_fp4x_fpo[];
+extern const u32 sh4_fp4x_fpo_size;
 
 /* D3DFORMAT */
 enum {
@@ -111,11 +115,13 @@ static u32 scratch_pos;
 
 static const rsxVertexProgram *vp;
 static void *vp_ucode;
-static const rsxFragmentProgram *fp;
-static void *fp_ucode;
-static u32 fp_off;
+static const rsxFragmentProgram *fp, *fp2x, *fp4x;
+static void *fp_ucode, *fp2x_ucode, *fp4x_ucode;
+static u32 fp_off, fp2x_off, fp4x_off;
 static u32 *white_tex_vram;
 static u32 white_tex_off;
+static uint16_t gamma_ramp[3][256];
+static float gamma_boost = 0.45f;  /* 默认 1.45x 亮度增益，纯黑保持为 0 */
 
 static void rsx_init_once(void) {
     if (gcm_ctx) return;
@@ -174,9 +180,26 @@ static void rsx_init_once(void) {
     memcpy(fp_ucode, fp_src, fp_sz);
     rsxAddressToOffset(fp_ucode, &fp_off);
 
+    fp2x = (const rsxFragmentProgram *)sh4_fp2x_fpo;
+    rsxFragmentProgramGetUCode(fp2x, &fp_src, &fp_sz);
+    fp2x_ucode = rsxMemalign(64, fp_sz);
+    memcpy(fp2x_ucode, fp_src, fp_sz);
+    rsxAddressToOffset(fp2x_ucode, &fp2x_off);
+
+    fp4x = (const rsxFragmentProgram *)sh4_fp4x_fpo;
+    rsxFragmentProgramGetUCode(fp4x, &fp_src, &fp_sz);
+    fp4x_ucode = rsxMemalign(64, fp_sz);
+    memcpy(fp4x_ucode, fp_src, fp_sz);
+    rsxAddressToOffset(fp4x_ucode, &fp4x_off);
+
     white_tex_vram = rsxMemalign(128, 128);
     white_tex_vram[0] = 0xFFFFFFFFu;
     rsxAddressToOffset(white_tex_vram, &white_tex_off);
+
+    for (int i = 0; i < 256; i++) {
+        uint16_t v = (uint16_t)(i * 257);
+        gamma_ramp[0][i] = gamma_ramp[1][i] = gamma_ramp[2][i] = v;
+    }
 
     gcmResetFlipStatus();
     rt_log("RSX initialized: %ux%u disp0=%p(%x) disp1=%p(%x) depth=%p(%x) fp=%p(%x) scratch=%p(%x)",
@@ -634,7 +657,6 @@ typedef struct {
     float x, y, z, w;
     float r, g, b, a;
     float u, v, s, t;
-    float sx, sy, sz, sw;
 } Ps3Vtx;
 
 extern s32 rsxContextCallback(gcmContextData *context, u32 count);
@@ -716,10 +738,6 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         }
         vout[i].s = 0.0f;
         vout[i].t = 1.0f;
-        vout[i].sx = cscale;
-        vout[i].sy = cscale;
-        vout[i].sz = cscale;
-        vout[i].sw = 1.0f;
     }
 
     float mvp[16], mv[16], mvp_t[16];
@@ -734,18 +752,8 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
         memcpy(mvp_t, mvp, 64);
     } else if (vs && vs->has_func) {
         if (vs->uses_c7) {
-            /* 3D vs_1_1 着色器：MVP 矩阵存放在 c[7..10] */
+            /* 3D vs_1_1 着色器：MVP 矩阵存放在 c[7..10]，负 w 顶点由硬件裁剪 */
             memcpy(mvp_t, dev->vsc[7], 64);
-            float sum_cw = 0.0f;
-            uint32_t sample_n = n_verts < 32 ? n_verts : 32;
-            for (uint32_t k = 0; k < sample_n; k++) {
-                sum_cw += mvp_t[12]*vout[k].x + mvp_t[13]*vout[k].y + mvp_t[14]*vout[k].z + mvp_t[15];
-            }
-            if (sum_cw < 0.0f) {
-                /* 若裁剪空间平均 w 为负（z 为正），翻转 x/y/w 行使 w > 0 且 z/w 落入 [0, 1] */
-                for (int k = 0; k < 8; k++) mvp_t[k] = -mvp_t[k];
-                for (int k = 12; k < 16; k++) mvp_t[k] = -mvp_t[k];
-            }
         } else {
             /* 2D vs_1_1 着色器：oPos = v0 * scale + bias (c[94]/c[95] 或 c[2]/c[3]) */
             const float *sc = vs->uses_c94 ? dev->vsc[94] : dev->vsc[2];
@@ -775,10 +783,19 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxSetDepthWriteEnable(gcm_ctx, dev->rs[14] ? GCM_TRUE : GCM_FALSE);
     u32 zfn = (dev->rs[23] >= 1 && dev->rs[23] <= 8) ? (0x0200u + dev->rs[23] - 1) : GCM_LEQUAL;
     rsxSetDepthFunc(gcm_ctx, zfn);
-    rsxSetCullFaceEnable(gcm_ctx, GCM_FALSE);
+    if (dev->rs[22] == 1) {
+        rsxSetCullFaceEnable(gcm_ctx, GCM_FALSE);
+    } else {
+        rsxSetCullFaceEnable(gcm_ctx, GCM_TRUE);
+        rsxSetFrontFace(gcm_ctx, GCM_FRONTFACE_CW);
+        rsxSetCullFace(gcm_ctx, dev->rs[22] == 2 ? GCM_CULL_FRONT : GCM_CULL_BACK);
+    }
     rsxSetZMinMaxControl(gcm_ctx, GCM_FALSE, GCM_FALSE, GCM_TRUE);
     rsxSetUserClipPlaneControl(gcm_ctx, 0, 0, 0, 0, 0, 0);
     rsxSetShadeModel(gcm_ctx, GCM_SHADE_MODEL_SMOOTH);
+
+    /* 保留基础帧统计，关闭高频逐次绘制刷屏 */
+    (void)0;
 
     if (dev->rs[27]) {  /* D3DRS_ALPHABLENDENABLE */
         rsxSetBlendEnable(gcm_ctx, GCM_TRUE);
@@ -846,12 +863,13 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     rsxLoadVertexProgram(gcm_ctx, vp, vp_ucode);
     rsxSetVertexAttribOutputMask(gcm_ctx, vp->output_mask);
     rsx_set_vp_consts4f(gcm_ctx, 0, 4, mvp_t);
-    rsxLoadFragmentProgramLocation(gcm_ctx, fp, fp_off, GCM_LOCATION_RSX);
+    const rsxFragmentProgram *use_fp = (cop == 5) ? fp2x : (cop == 6) ? fp4x : fp;
+    u32 use_fp_off = (cop == 5) ? fp2x_off : (cop == 6) ? fp4x_off : fp_off;
+    rsxLoadFragmentProgramLocation(gcm_ctx, use_fp, use_fp_off, GCM_LOCATION_RSX);
 
     rsxBindVertexArrayAttrib(gcm_ctx, 0, 0, vbuf_off, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(gcm_ctx, 3, 0, vbuf_off + 16, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     rsxBindVertexArrayAttrib(gcm_ctx, 8, 0, vbuf_off + 32, sizeof(Ps3Vtx), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(gcm_ctx, 9, 0, vbuf_off + 48, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
 
     if (idx_va) {
         u32 n_idx = prim_verts(pt, n_prims);
@@ -909,7 +927,7 @@ static void device_reset(uint32_t pp) {
     mat_ident(dev->view); mat_ident(dev->proj);
     for (int i = 0; i < 4; i++) mat_ident(dev->world[i]);
     for (int i = 0; i < MAX_STAGES; i++) mat_ident(dev->texm[i]);
-    dev->rs[7] = 1; dev->rs[14] = 1; dev->rs[19] = 2; dev->rs[20] = 1;
+    dev->rs[7] = 1; dev->rs[14] = 1; dev->rs[19] = 2; dev->rs[20] = 1; dev->rs[22] = 3; dev->rs[23] = 4;
     rsx_bind_targets();
 }
 
@@ -921,6 +939,86 @@ METHOD(dev_Present, 5) {
     if (rt_frame <= 5 || (rt_frame % 30) == 0)
         rt_log("dev_Present frame=%d cur_fb=%u draws=%d", rt_frame, cur_fb, frame_draws);
     frame_draws = 0;
+    if (gamma_boost > 0.01f) {
+        /* 零拷贝乘法亮度提亮：result = dst * (1 + gamma_boost)，纯黑像素保持为 0 */
+        float b = gamma_boost > 1.0f ? 1.0f : gamma_boost;
+        gcmSurface sf;
+        memset(&sf, 0, sizeof sf);
+        sf.type = GCM_SURFACE_TYPE_LINEAR;
+        sf.antiAlias = GCM_SURFACE_CENTER_1;
+        sf.colorFormat = GCM_SURFACE_A8R8G8B8;
+        sf.colorTarget = GCM_SURFACE_TARGET_0;
+        sf.colorLocation[0] = GCM_LOCATION_RSX;
+        sf.colorOffset[0] = disp_off[cur_fb];
+        sf.colorPitch[0] = disp_pitch;
+        for (int i = 1; i < 4; i++) {
+            sf.colorLocation[i] = GCM_LOCATION_RSX;
+            sf.colorOffset[i] = disp_off[cur_fb];
+            sf.colorPitch[i] = 64;
+        }
+        sf.depthFormat = GCM_SURFACE_ZETA_Z24S8;
+        sf.depthLocation = GCM_LOCATION_RSX;
+        sf.depthOffset = depth_off;
+        sf.depthPitch = depth_pitch;
+        sf.width = disp_w; sf.height = disp_h;
+        rsxSetSurface(gcm_ctx, &sf);
+        rsxSetViewportClip(gcm_ctx, 0, disp_w, disp_h);
+        rsxSetViewport(gcm_ctx, 0, 0, disp_w, disp_h, 0.0f, 1.0f,
+                       (const f32[4]){disp_w * 0.5f, disp_h * -0.5f, 1.0f, 0.0f},
+                       (const f32[4]){disp_w * 0.5f, disp_h * 0.5f, 0.0f, 0.0f});
+        rsxSetScissor(gcm_ctx, 0, 0, disp_w, disp_h);
+        rsxSetColorMask(gcm_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B);
+        rsxSetDepthTestEnable(gcm_ctx, GCM_FALSE);
+        rsxSetDepthWriteEnable(gcm_ctx, GCM_FALSE);
+        rsxSetCullFaceEnable(gcm_ctx, GCM_FALSE);
+        rsxSetBlendEnable(gcm_ctx, GCM_TRUE);
+        rsxSetBlendFunc(gcm_ctx, GCM_DST_COLOR, GCM_ONE, GCM_ZERO, GCM_ONE);
+        rsxSetBlendEquation(gcm_ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
+
+        static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        u32 qoff = 0;
+        Ps3Vtx *q = (Ps3Vtx *)rsx_scratch_alloc(4 * sizeof(Ps3Vtx), &qoff);
+        static const float qxy[4][4] = {
+            {-1.0f,  1.0f, 0.0f, 0.0f},
+            { 1.0f,  1.0f, 1.0f, 0.0f},
+            {-1.0f, -1.0f, 0.0f, 1.0f},
+            { 1.0f, -1.0f, 1.0f, 1.0f},
+        };
+        for (int i = 0; i < 4; i++) {
+            q[i].x = qxy[i][0]; q[i].y = qxy[i][1]; q[i].z = 0.0f; q[i].w = 1.0f;
+            q[i].r = b; q[i].g = b; q[i].b = b; q[i].a = 1.0f;
+            q[i].u = qxy[i][2]; q[i].v = qxy[i][3]; q[i].s = 0.0f; q[i].t = 1.0f;
+        }
+        gcmTexture wt;
+        memset(&wt, 0, sizeof wt);
+        wt.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
+        wt.mipmap = 1; wt.dimension = GCM_TEXTURE_DIMS_2D;
+        wt.remap = ((GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_B_SHIFT) |
+                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_G_SHIFT) |
+                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_R_SHIFT) |
+                    (GCM_TEXTURE_REMAP_TYPE_REMAP << GCM_TEXTURE_REMAP_TYPE_A_SHIFT) |
+                    (GCM_TEXTURE_REMAP_COLOR_B << GCM_TEXTURE_REMAP_COLOR_B_SHIFT) |
+                    (GCM_TEXTURE_REMAP_COLOR_G << GCM_TEXTURE_REMAP_COLOR_G_SHIFT) |
+                    (GCM_TEXTURE_REMAP_COLOR_R << GCM_TEXTURE_REMAP_COLOR_R_SHIFT) |
+                    (GCM_TEXTURE_REMAP_COLOR_A << GCM_TEXTURE_REMAP_COLOR_A_SHIFT));
+        wt.width = 1; wt.height = 1; wt.depth = 1;
+        wt.location = GCM_LOCATION_RSX; wt.pitch = 4; wt.offset = white_tex_off;
+        rsxInvalidateTextureCache(gcm_ctx, GCM_INVALIDATE_TEXTURE);
+        rsxLoadTexture(gcm_ctx, 0, &wt);
+        rsxTextureControl(gcm_ctx, 0, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+        rsxTextureFilter(gcm_ctx, 0, 0, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+        rsxTextureWrapMode(gcm_ctx, 0, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+
+        rsxInvalidateVertexCache(gcm_ctx);
+        rsxLoadVertexProgram(gcm_ctx, vp, vp_ucode);
+        rsxSetVertexAttribOutputMask(gcm_ctx, vp->output_mask);
+        rsx_set_vp_consts4f(gcm_ctx, 0, 4, ident);
+        rsxLoadFragmentProgramLocation(gcm_ctx, fp, fp_off, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(gcm_ctx, 0, 0, qoff, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(gcm_ctx, 3, 0, qoff + 16, sizeof(Ps3Vtx), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxBindVertexArrayAttrib(gcm_ctx, 8, 0, qoff + 32, sizeof(Ps3Vtx), 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+        rsxDrawVertexArray(gcm_ctx, GCM_TYPE_TRIANGLE_STRIP, 0, 4);
+    }
     if (!first_flip) {
         int spins = 0;
         while (gcmGetFlipStatus() != 0 && spins++ < 5000) usleep(100);
@@ -948,10 +1046,37 @@ METHOD(dev_Present, 5) {
 }
 METHOD(dev_GetBackBuffer, 4) { res_addref(dev->backbuffer); MEM32_W(ARG(3), dev->backbuffer); return 0; }
 METHOD(dev_GetRasterStatus, 2) { MEM32_W(ARG(1), 0); MEM32_W(ARG(1) + 4, 0); return 0; }
-METHOD(dev_SetGammaRamp, 3) { return 0; }
-METHOD(dev_GetGammaRamp, 2) { memset(GPTR(ARG(1)), 0, 1536); return 0; }
+METHOD(dev_SetGammaRamp, 3) {
+    uint32_t p = ARG(2);
+    if (!p) return 0;
+    for (int i = 0; i < 256; i++) {
+        gamma_ramp[0][i] = MEM16(p + 0    + i * 2);
+        gamma_ramp[1][i] = MEM16(p + 512  + i * 2);
+        gamma_ramp[2][i] = MEM16(p + 1024 + i * 2);
+    }
+    int mid = (int)(gamma_ramp[0][128] >> 8);
+    float boost = 0.45f + (mid - 128) / 48.0f;
+    if (boost < 0.0f) boost = 0.0f;
+    if (boost > 1.0f) boost = 1.0f;
+    gamma_boost = boost;
+    static int glog;
+    if (glog < 12) {
+        rt_log("SetGammaRamp[%d] mid=%d boost=%.2f", glog++, mid, gamma_boost);
+    }
+    return 0;
+}
+METHOD(dev_GetGammaRamp, 2) {
+    uint32_t p = ARG(1);
+    if (!p) return 0;
+    for (int c = 0; c < 3; c++)
+        for (int i = 0; i < 256; i++) MEM16_W(p + c * 512 + i * 2, gamma_ramp[c][i]);
+    return 0;
+}
 
-METHOD(dev_CreateTexture, 8) { MEM32_W(ARG(7), res_texture(ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), 0)); return 0; }
+METHOD(dev_CreateTexture, 8) {
+    uint32_t h = res_texture(ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), 0);
+    if (ARG(1) == 1280 && ARG(2) == 720) rt_log("[DEBUG-9f1 f=%d] CreateTexture %X 1280x720 fmt=%x", rt_frame, h, ARG(5));
+    MEM32_W(ARG(7), h); return 0; }
 METHOD(dev_CreateCubeTexture, 7) { MEM32_W(ARG(6), res_texture(ARG(1), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), 1)); return 0; }
 METHOD(dev_CreateVertexBuffer, 6) { MEM32_W(ARG(5), res_buffer(RES_VB, ARG(1), ARG(2), ARG(3), ARG(4))); return 0; }
 METHOD(dev_CreateIndexBuffer, 6) { MEM32_W(ARG(5), res_buffer(RES_IB, ARG(1), ARG(2), ARG(3), ARG(4))); return 0; }
@@ -960,6 +1085,10 @@ METHOD(dev_CreateDepthStencilSurface, 6) { MEM32_W(ARG(5), res_surface(ARG(1), A
 METHOD(dev_CreateImageSurface, 5) { MEM32_W(ARG(4), res_surface(ARG(1), ARG(2), ARG(3), 0, 0)); return 0; }
 
 METHOD(dev_SetRenderTarget, 3) {
+    if (rt_frame >= 1250 && rt_frame <= 1320) {
+        Ps3Res *r1 = res_of(ARG(2));
+        rt_log("[DEBUG-9f1 f=%d] SetRenderTarget rt=%X ds=%X (%ux%u)", rt_frame, ARG(1), ARG(2), r1 ? r1->w : 0, r1 ? r1->h : 0);
+    }
     if (ARG(1)) { res_addref(ARG(1)); res_release(dev->rt); dev->rt = ARG(1); }
     if (ARG(2)) { res_addref(ARG(2)); }
     res_release(dev->ds);
@@ -979,7 +1108,7 @@ METHOD(dev_Clear, 7) {
     uint32_t count = ARG(1), prects = ARG(2), flags = ARG(3), color = ARG(4);
     float z = ARGF(5);
     static int clog;
-    if (clog < 5 || rt_frame == 2400) { rt_log("dev_Clear[f=%d] flags=%x color=%08x z=%.3f", rt_frame, flags, color, z); clog++; }
+    if (clog < 5 || rt_frame == 2400 || (rt_frame >= 900 && rt_frame <= 5200)) { rt_log("dev_Clear[f=%d] flags=%x color=%08x z=%.3f", rt_frame, flags, color, z); clog++; }
     u32 mask = 0;
     if (flags & 1) {
         /* 清除前恢复全通道写入掩码与裁剪区，避免受上一帧绘制状态影响 */
@@ -1063,27 +1192,125 @@ METHOD(dev_SetLight, 3) { return 0; }
 METHOD(dev_LightEnable, 3) { return 0; }
 METHOD(dev_GetLightEnable, 3) { MEM32_W(ARG(2), 0); return 0; }
 METHOD(dev_SetClipPlane, 3) { return 0; }
-METHOD(dev_SetRenderState, 3) { if (ARG(1) < RS_COUNT) dev->rs[ARG(1)] = ARG(2); return 0; }
+/* ---- StateBlock 状态块录制与回放 ---- */
+typedef struct {
+    uint8_t rs[RS_COUNT];
+    uint8_t tss[MAX_STAGES][TSS_COUNT];
+    uint8_t tex[MAX_STAGES];
+    uint8_t vs, ps;
+} SbMask;
+
+typedef struct {
+    SbMask mask;
+    uint32_t rs[RS_COUNT];
+    uint32_t tss[MAX_STAGES][TSS_COUNT];
+    uint32_t tex[MAX_STAGES];
+    uint32_t vs, ps;
+} Ps3StateBlock;
+
+static Ps3StateBlock *sb_blocks[512];
+static Ps3Dev sb_scratch, *sb_real;
+static SbMask sb_rec_mask;
+static int sb_recording;
+#define SB_MARK(field) do { if (sb_recording) sb_rec_mask.field = 1; } while (0)
+
+static void sb_xfer(Ps3StateBlock *b, int apply) {
+    for (int i = 0; i < RS_COUNT; i++) if (b->mask.rs[i]) {
+        if (apply) dev->rs[i] = b->rs[i]; else b->rs[i] = dev->rs[i];
+    }
+    for (int s = 0; s < MAX_STAGES; s++) {
+        for (int i = 0; i < TSS_COUNT; i++) if (b->mask.tss[s][i]) {
+            if (apply) dev->tss[s][i] = b->tss[s][i]; else b->tss[s][i] = dev->tss[s][i];
+        }
+        if (b->mask.tex[s]) {
+            if (apply) {
+                if (b->tex[s]) res_addref(b->tex[s]);
+                res_release(dev->tex[s]);
+                dev->tex[s] = b->tex[s];
+            } else {
+                b->tex[s] = dev->tex[s];
+            }
+        }
+    }
+    if (b->mask.vs) { if (apply) dev->vs = b->vs; else b->vs = dev->vs; }
+    if (b->mask.ps) { if (apply) dev->ps = b->ps; else b->ps = dev->ps; }
+}
+
+static uint32_t sb_new(const SbMask *m) {
+    for (uint32_t i = 1; i < 512; i++) {
+        if (!sb_blocks[i]) {
+            Ps3StateBlock *b = calloc(1, sizeof *b);
+            if (!b) return 0;
+            if (m) b->mask = *m;
+            else memset(&b->mask, 1, sizeof b->mask);
+            sb_xfer(b, 0);
+            sb_blocks[i] = b;
+            return i;
+        }
+    }
+    return 0;
+}
+
+METHOD(dev_SetRenderState, 3) {
+    if (ARG(1) < RS_COUNT) { dev->rs[ARG(1)] = ARG(2); SB_MARK(rs[ARG(1)]); }
+    return 0;
+}
 METHOD(dev_GetRenderState, 3) { MEM32_W(ARG(2), ARG(1) < RS_COUNT ? dev->rs[ARG(1)] : 0); return 0; }
-METHOD(dev_BeginStateBlock, 1) { return 0; }
-METHOD(dev_EndStateBlock, 2) { MEM32_W(ARG(1), 1); return 0; }
-METHOD(dev_ApplyStateBlock, 2) { return 0; }
-METHOD(dev_CaptureStateBlock, 2) { return 0; }
-METHOD(dev_DeleteStateBlock, 2) { return 0; }
-METHOD(dev_CreateStateBlock, 3) { MEM32_W(ARG(2), 1); return 0; }
+METHOD(dev_BeginStateBlock, 1) {
+    if (sb_recording) return D3DERR_INVALIDCALL;
+    sb_scratch = *dev;
+    sb_real = dev;
+    dev = &sb_scratch;
+    memset(&sb_rec_mask, 0, sizeof sb_rec_mask);
+    sb_recording = 1;
+    return 0;
+}
+METHOD(dev_EndStateBlock, 2) {
+    if (!sb_recording) return D3DERR_INVALIDCALL;
+    sb_recording = 0;
+    uint32_t id = sb_new(&sb_rec_mask);
+    dev = sb_real;
+    MEM32_W(ARG(1), id);
+    return 0;
+}
+METHOD(dev_ApplyStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) sb_xfer(sb_blocks[id], 1);
+    return 0;
+}
+METHOD(dev_CaptureStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) sb_xfer(sb_blocks[id], 0);
+    return 0;
+}
+METHOD(dev_DeleteStateBlock, 2) {
+    uint32_t id = ARG(1);
+    if (id < 512 && sb_blocks[id]) { free(sb_blocks[id]); sb_blocks[id] = NULL; }
+    return 0;
+}
+METHOD(dev_CreateStateBlock, 3) { MEM32_W(ARG(2), sb_new(NULL)); return 0; }
 METHOD(dev_SetClipStatus, 2) { return 0; }
 METHOD(dev_GetClipStatus, 2) { return 0; }
 METHOD(dev_GetTexture, 3) { uint32_t t = ARG(1) < MAX_STAGES ? dev->tex[ARG(1)] : 0; res_addref(t); MEM32_W(ARG(2), t); return 0; }
 METHOD(dev_SetTexture, 3) {
     if (ARG(1) < MAX_STAGES) {
-        if (ARG(2)) res_addref(ARG(2));
-        res_release(dev->tex[ARG(1)]);
+        SB_MARK(tex[ARG(1)]);
+        if (!sb_recording) {
+            if (ARG(2)) res_addref(ARG(2));
+            res_release(dev->tex[ARG(1)]);
+        }
         dev->tex[ARG(1)] = ARG(2);
     }
     return 0;
 }
 METHOD(dev_GetTextureStageState, 4) { MEM32_W(ARG(3), ARG(1) < MAX_STAGES && ARG(2) < TSS_COUNT ? dev->tss[ARG(1)][ARG(2)] : 0); return 0; }
-METHOD(dev_SetTextureStageState, 4) { if (ARG(1) < MAX_STAGES && ARG(2) < TSS_COUNT) dev->tss[ARG(1)][ARG(2)] = ARG(3); return 0; }
+METHOD(dev_SetTextureStageState, 4) {
+    if (ARG(1) < MAX_STAGES && ARG(2) < TSS_COUNT) {
+        dev->tss[ARG(1)][ARG(2)] = ARG(3);
+        SB_MARK(tss[ARG(1)][ARG(2)]);
+    }
+    return 0;
+}
 METHOD(dev_ValidateDevice, 2) { MEM32_W(ARG(1), 1); return 0; }
 METHOD(dev_SetPaletteEntries, 3) {
     uint32_t p = ARG(1) & 0xFF;
@@ -1175,7 +1402,7 @@ METHOD(dev_CreateVertexShader, 5) {
     MEM32_W(ARG(3), VS_BASE);
     return 0;
 }
-METHOD(dev_SetVertexShader, 2) { dev->vs = ARG(1); return 0; }
+METHOD(dev_SetVertexShader, 2) { dev->vs = ARG(1); SB_MARK(vs); return 0; }
 METHOD(dev_GetVertexShader, 2) { MEM32_W(ARG(1), dev->vs); return 0; }
 static uint32_t ps_seq = 1;
 METHOD(dev_DeleteVertexShader, 2) {
@@ -1214,7 +1441,7 @@ METHOD(dev_SetIndices, 3) {
 }
 METHOD(dev_GetIndices, 3) { res_addref(dev->ib); MEM32_W(ARG(1), dev->ib); MEM32_W(ARG(2), dev->base_vertex); return 0; }
 METHOD(dev_CreatePixelShader, 3) { MEM32_W(ARG(2), ps_seq++); return 0; }
-METHOD(dev_SetPixelShader, 2) { dev->ps = ARG(1); return 0; }
+METHOD(dev_SetPixelShader, 2) { dev->ps = ARG(1); SB_MARK(ps); return 0; }
 METHOD(dev_GetPixelShader, 2) { MEM32_W(ARG(1), dev->ps); return 0; }
 METHOD(dev_DeletePixelShader, 2) { return 0; }
 METHOD(dev_SetPixelShaderConstant, 4) {
@@ -1242,7 +1469,7 @@ METHOD(dev_CopyRects, 6) {
     Ps3Res *src = res_of(ARG(1)), *dst = res_of(ARG(4));
     uint32_t prects = ARG(2), crects = ARG(3), ppts = ARG(5);
     static int crlog;
-    if ((crlog < 10 || rt_frame == 2400) && src && dst) {
+    if ((crlog < 10 || rt_frame == 2400 || (rt_frame >= 1250 && rt_frame <= 1320)) && src && dst) {
         rt_log("CopyRects[f=%d #%d] %X(%ux%u fmt=%x mem=%08X) -> %X(%ux%u fmt=%x mem=%08X) c=%u",
                rt_frame, crlog++, src->obj, src->w, src->h, src->fmt, src->mem, dst->obj, dst->w, dst->h, dst->fmt, dst->mem, crects);
     }

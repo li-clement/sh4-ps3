@@ -1,0 +1,6 @@
+!!ARBfp1.0
+TEMP R0;
+TEX R0, fragment.texcoord[0], texture[0], 2D;
+MUL R0, R0, fragment.color;
+MUL result.color, R0, {4.0, 4.0, 4.0, 1.0};
+END

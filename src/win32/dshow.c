@@ -434,6 +434,12 @@ METHOD(graph_AddSourceFilter, 4) {  /* (LPCWSTR file, LPCWSTR name, IBaseFilter 
     return S_OK;
 }
 
+METHOD(graph_RenderFile_dbg, 3) {
+    char file[260] = "";
+    for (int i = 0; i < 259 && MEM16(ARG(1) + 2 * i); i++) file[i] = (char)MEM16(ARG(1) + 2 * i);
+    rt_log("[DEBUG-9f1] IGraphBuilder::RenderFile(\"%s\")", file);
+    return S_OK;
+}
 static const ComEntry graph_vt[] = {
     {"IGraphBuilder::QueryInterface", g_QueryInterface}, {"IGraphBuilder::AddRef", u_AddRef},
     {"IGraphBuilder::Release", u_Release}, {"IGraphBuilder::AddFilter", graph_AddFilter},
@@ -441,7 +447,7 @@ static const ComEntry graph_vt[] = {
     {"IGraphBuilder::FindFilterByName", notimpl_3}, {"IGraphBuilder::ConnectDirect", graph_ConnectDirect},
     {"IGraphBuilder::Reconnect", ok_2}, {"IGraphBuilder::Disconnect", ok_2},
     {"IGraphBuilder::SetDefaultSyncSource", ok_1}, {"IGraphBuilder::Connect", graph_Connect},
-    {"IGraphBuilder::Render", ok_2}, {"IGraphBuilder::RenderFile", ok_3},
+    {"IGraphBuilder::Render", ok_2}, {"IGraphBuilder::RenderFile", graph_RenderFile_dbg},
     {"IGraphBuilder::AddSourceFilter", graph_AddSourceFilter}, {"IGraphBuilder::SetLogFile", ok_2},
     {"IGraphBuilder::Abort", ok_1}, {"IGraphBuilder::ShouldOperationContinue", ok_1},
 };
@@ -601,6 +607,7 @@ static void dshow_init(void) {
 WINAPI(CoCreateInstance, "CoCreateInstance", 5) {
     dshow_init();
     uint32_t clsid = guid_data1(ARG(0)), out = ARG(4);
+    rt_log("[DEBUG-9f1] CoCreateInstance clsid=%08X ctx=%08X out=%08X", clsid, ARG(3), out);
     switch (clsid) {
     case 0xE436EBB3u: return graph_interface(ARG(3), out);  /* CLSID_FilterGraph */
     case 0x336475D0u: case 0x4A2286E0u: case 0xFEB50740u: case 0x79376820u:
