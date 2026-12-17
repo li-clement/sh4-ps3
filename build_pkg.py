@@ -373,7 +373,9 @@ def build_pkg(
         tmp_pkg.unlink()
     if out_pkg.exists():
         out_pkg.unlink()
-    run_cmd([str(pkg_bin), f"--contentid={CONTENT_ID}", str(stage), str(tmp_pkg)])
+    # 传给 pkg 的目录路径末尾必须带斜杠，否则内部条目会带前导 '/' 导致 RPCS3/PS3 报路径逃逸错误
+    stage_arg = f"{stage}{os.sep}"
+    run_cmd([str(pkg_bin), f"--contentid={CONTENT_ID}", stage_arg, str(tmp_pkg)])
     finalized = False
     if finalize_bin:
         print(f"  > {finalize_bin} {tmp_pkg}")
