@@ -330,6 +330,32 @@ WINAPI(DeleteCriticalSection, "DeleteCriticalSection", 1) { return 0; }
 WINAPI(EnterCriticalSection, "EnterCriticalSection", 1) { pthread_mutex_lock(cs_get(ARG(0))); return 0; }
 WINAPI(LeaveCriticalSection, "LeaveCriticalSection", 1) { pthread_mutex_unlock(cs_get(ARG(0))); return 0; }
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+static uint32_t atomic_rmw_le32(uint32_t va, uint32_t (*op)(uint32_t cur, uint32_t arg), uint32_t arg, int ret_new) {
+    uint32_t *p = (uint32_t *)GPTR(va);
+    uint32_t raw = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint32_t cur = __builtin_bswap32(raw);
+        uint32_t next = op(cur, arg);
+        uint32_t next_raw = __builtin_bswap32(next);
+        if (__atomic_compare_exchange_n(p, &raw, next_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return ret_new ? next : cur;
+    }
+}
+static uint32_t op_xchg(uint32_t cur, uint32_t arg) { (void)cur; return arg; }
+static uint32_t op_add(uint32_t cur, uint32_t arg) { return cur + arg; }
+WINAPI(InterlockedExchange, "InterlockedExchange", 2) { return atomic_rmw_le32(ARG(0), op_xchg, ARG(1), 0); }
+WINAPI(InterlockedIncrement, "InterlockedIncrement", 1) { return atomic_rmw_le32(ARG(0), op_add, 1u, 1); }
+WINAPI(InterlockedDecrement, "InterlockedDecrement", 1) { return atomic_rmw_le32(ARG(0), op_add, 0xFFFFFFFFu, 1); }
+WINAPI(InterlockedExchangeAdd, "InterlockedExchangeAdd", 2) { return atomic_rmw_le32(ARG(0), op_add, ARG(1), 0); }
+WINAPI(InterlockedCompareExchange, "InterlockedCompareExchange", 3) {
+    uint32_t *p = (uint32_t *)GPTR(ARG(0));
+    uint32_t expected_raw = __builtin_bswap32(ARG(2));
+    uint32_t desired_raw = __builtin_bswap32(ARG(1));
+    __atomic_compare_exchange_n(p, &expected_raw, desired_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return __builtin_bswap32(expected_raw);
+}
+#else
 WINAPI(InterlockedExchange, "InterlockedExchange", 2) {
     return __atomic_exchange_n((uint32_t *)GPTR(ARG(0)), ARG(1), __ATOMIC_SEQ_CST);
 }
@@ -341,6 +367,7 @@ WINAPI(InterlockedCompareExchange, "InterlockedCompareExchange", 3) {
     __atomic_compare_exchange_n((uint32_t *)GPTR(ARG(0)), &expected, ARG(1), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return expected;  /* the initial value either way */
 }
+#endif
 
 /* ---- threads ---- */
 

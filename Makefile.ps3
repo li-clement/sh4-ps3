@@ -38,6 +38,9 @@ $(BUILD):
 $(BUILD)/gen_%.o: src/recomp/gen/%.c | $(BUILD)
 	$(CC) $(GEN_CFLAGS) -c $< -o $@
 
+$(BUILD)/d3d8_ps3.o: src/d3d8/d3d8_ps3.c | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -fno-math-errno -fno-trapping-math -funroll-loops -Wall -c $< -o $@
+
 $(BUILD)/%.o: %.c | $(BUILD)
 	$(CC) $(CFLAGS) -Wall -c $< -o $@
 

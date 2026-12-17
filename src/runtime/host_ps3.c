@@ -135,10 +135,10 @@ void *host_arena_reserve(void) {
     uint32_t seg_hi = HEAP_SEG_MAX;
     for (; seg_hi >= HEAP_SEG_MIN; seg_hi -= 2) {
         if (sysMemoryAllocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0) {
-            /* 为后续 host_io(1 MB)、load_exe(3 MB) 与 C 堆预留 6 MB 系统余量 */
-            if (seg_hi - 6 >= HEAP_SEG_MIN) {
+            /* 为后续 host_io(1 MB)、load_exe(3 MB) 与 C 堆（pl_mpeg 等）预留 12 MB 系统余量 */
+            if (seg_hi - 12 >= HEAP_SEG_MIN) {
                 sysMemoryFree(heap_addr);
-                seg_hi -= 6;
+                seg_hi -= 12;
                 if (sysMemoryAllocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0)
                     heap_arena = (uint8_t *)(uintptr_t)heap_addr;
             } else {

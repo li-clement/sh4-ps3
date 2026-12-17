@@ -18,14 +18,34 @@ enum { DEV_KEYBOARD = 1, DEV_MOUSE, DEV_PAD };
 static int ps3_pad_inited;
 static padData ps3_pad_data;
 static int ps3_pad_ok;
+
+static void ps3_pad_reset_neutral(void) {
+    memset(&ps3_pad_data, 0, sizeof ps3_pad_data);
+    ps3_pad_data.ANA_L_H = 128;
+    ps3_pad_data.ANA_L_V = 128;
+    ps3_pad_data.ANA_R_H = 128;
+    ps3_pad_data.ANA_R_V = 128;
+}
+
 static int get_pad(void) {
-    if (!ps3_pad_inited) { ioPadInit(7); ps3_pad_inited = 1; }
+    if (!ps3_pad_inited) {
+        ps3_pad_reset_neutral();
+        ioPadInit(7);
+        ps3_pad_inited = 1;
+    }
     padInfo2 info;
     if (ioPadGetInfo2(&info) == 0 && info.port_status[0]) {
-        ioPadGetData(0, &ps3_pad_data);
+        /* Drain queued pad packets so frame drops never leave stale/delayed input. */
+        for (int n = 0; n < 4; n++) {
+            padData tmp;
+            memset(&tmp, 0, sizeof tmp);
+            if (ioPadGetData(0, &tmp) == 0 && tmp.len > 0) ps3_pad_data = tmp;
+            else break;
+        }
         ps3_pad_ok = 1;
         return 1;
     }
+    ps3_pad_reset_neutral();
     ps3_pad_ok = 0;
     return 0;
 }
@@ -174,7 +194,7 @@ static int ff_muted;  /* DISFFC_STOPALL / SETACTUATORSOFF */
 static void rumble(uint32_t mag, uint32_t dur_us) {
 #ifdef __PS3__
     (void)dur_us;
-    if (!get_pad()) return;
+    if (!ps3_pad_inited || !ps3_pad_ok) return;
     if (ff_muted) mag = 0;
     padActParam act = {0};
     act.small_motor = mag > 3000 ? 1 : 0;
@@ -355,7 +375,13 @@ static int32_t pad_axis(int ok, uint32_t dev, int i) {
     else if (i == 1) v = ps3_pad_data.ANA_L_V;
     else if (i == 2) v = ps3_pad_data.ANA_R_H;
     else if (i == 3) v = ps3_pad_data.ANA_R_V;
-    return (int32_t)axis(dev, (v - 128) * 256);
+    int d = v - 128;
+    if (d >= -16 && d <= 16) return (int32_t)axis(dev, 0);
+    int scaled = d > 0 ? ((d - 16) * 32767 / (127 - 16))
+                       : ((d + 16) * 32768 / (128 - 16));
+    if (scaled > 32767) scaled = 32767;
+    if (scaled < -32768) scaled = -32768;
+    return (int32_t)axis(dev, scaled);
 }
 
 static int pad_button(int ok, int i) {

@@ -30,13 +30,16 @@ static Buf *bufs[MAX_BUFS];
 #ifdef __PS3__
 static sys_mutex_t mx;
 static int mx_inited;
-static void lock_mx(void) {
+static void init_mx(void) {
     if (!mx_inited) {
         sys_mutex_attr_t a;
         sysMutexAttrInitialize(a);
         sysMutexCreate(&mx, &a);
         mx_inited = 1;
     }
+}
+static void lock_mx(void) {
+    init_mx();
     sysMutexLock(mx, 0);
 }
 #define LOCK_MX() lock_mx()
@@ -118,7 +121,10 @@ static void mix(void *ud, uint8_t *stream, int len) {
     for (int i = 0; i < MAX_BUFS; i++) {
         Buf *b = bufs[i];
         if (!b || !b->playing || (b->flags & 1)) continue;
-        uint32_t nframes = b->size / frame_bytes(b);
+        int fb = frame_bytes(b);
+        if (fb <= 0) continue;
+        uint32_t nframes = b->size / (uint32_t)fb;
+        if (!nframes) continue;
         double step = (double)(b->freq ? b->freq : b->rate) / OUT_RATE;
         float vol = db_gain(b->volume), gl = 1, gr = 1;
         if ((b->flags & 0x10) && b->mode3d != 2) gains_3d(b, &gl, &gr);
@@ -130,14 +136,14 @@ static void mix(void *ud, uint8_t *stream, int len) {
             uint32_t p = (uint32_t)b->pos;
             if (p >= nframes) {
                 if (!b->looping) { b->playing = 0; b->pos = 0; break; }
-                b->pos -= nframes;
+                while (b->pos >= (double)nframes) b->pos -= (double)nframes;
                 p = (uint32_t)b->pos;
             }
-            uint32_t prev_byte = p * frame_bytes(b);
+            uint32_t prev_byte = p * (uint32_t)fb;
             out[2 * f] += sample(b, p, 0) * vol * gl;
             out[2 * f + 1] += sample(b, p, 1) * vol * gr;
             b->pos += step;
-            uint32_t now_byte = ((uint32_t)b->pos % nframes) * frame_bytes(b);
+            uint32_t now_byte = ((uint32_t)b->pos % nframes) * (uint32_t)fb;
             for (uint32_t n = 0; n < b->n_notify; n++) {  /* cursor crossed a notification offset */
                 uint32_t o = b->notify_off[n];
                 if (o == 0xFFFFFFFFu) continue;
@@ -159,7 +165,8 @@ static void mix(void *ud, uint8_t *stream, int len) {
 #ifdef __PS3__
 static void ps3_audio_thread(void *arg) {
     (void)arg;
-    if (audioInit() != 0) { rt_log("ps3 audioInit failed"); return; }
+    s32 rc = audioInit();
+    if (rc != 0 && (u32)rc != 0x80310701u) { rt_log("ps3 audioInit failed: 0x%x", (unsigned)rc); return; }
     audioPortParam params = {
         .numChannels = AUDIO_PORT_2CH,
         .numBlocks = AUDIO_BLOCK_8,
@@ -167,26 +174,39 @@ static void ps3_audio_thread(void *arg) {
         .level = 1.0f,
     };
     u32 port_num = 0;
-    if (audioPortOpen(&params, &port_num) != 0) { rt_log("ps3 audioPortOpen failed"); return; }
+    rc = audioPortOpen(&params, &port_num);
+    if (rc != 0) { rt_log("ps3 audioPortOpen failed: 0x%x", (unsigned)rc); return; }
     audioPortConfig cfg;
-    audioGetPortConfig(port_num, &cfg);
+    memset(&cfg, 0, sizeof cfg);
+    rc = audioGetPortConfig(port_num, &cfg);
+    if (rc != 0) { rt_log("ps3 audioGetPortConfig failed: 0x%x", (unsigned)rc); return; }
     sys_event_queue_t q;
     u64 qkey = 0;
-    audioCreateNotifyEventQueue(&q, &qkey);
-    audioSetNotifyEventQueue(qkey);
-    audioPortStart(port_num);
+    rc = audioCreateNotifyEventQueue(&q, &qkey);
+    if (rc != 0) { rt_log("ps3 audioCreateNotifyEventQueue failed: 0x%x", (unsigned)rc); return; }
+    rc = audioSetNotifyEventQueue(qkey);
+    if (rc != 0) { rt_log("ps3 audioSetNotifyEventQueue failed: 0x%x", (unsigned)rc); return; }
+    rc = audioPortStart(port_num);
+    if (rc != 0) { rt_log("ps3 audioPortStart failed: 0x%x", (unsigned)rc); return; }
+    rt_log("ps3 audio started: port=%u base=0x%x readIdx=0x%x ch=%u blk=%u size=%u",
+           (unsigned)port_num, (unsigned)cfg.audioDataStart, (unsigned)cfg.readIndex,
+           (unsigned)cfg.channelCount, (unsigned)cfg.numBlocks, (unsigned)cfg.portSize);
 
+    /* cellAudio's readIndex points to a big-endian 64-bit block index (0..numBlocks-1). */
     float *base = (float *)(uintptr_t)cfg.audioDataStart;
-    u32 *read_idx_ptr = (u32 *)(uintptr_t)cfg.readIndex;
-    u32 next_blk = (*read_idx_ptr + 1) % AUDIO_BLOCK_8;
+    volatile u64 *read_idx_ptr = (volatile u64 *)(uintptr_t)cfg.readIndex;
+    u32 num_blocks = cfg.numBlocks ? cfg.numBlocks : AUDIO_BLOCK_8;
+    u32 next_blk = (u32)((*read_idx_ptr + 2) % num_blocks);
+    sysEventQueueDrain(q);
     for (;;) {
         sys_event_t ev;
-        sysEventQueueReceive(q, &ev, 0);
-        u32 cur = *read_idx_ptr;
-        while (next_blk != cur) {
+        if (sysEventQueueReceive(q, &ev, 0) != 0) continue;
+        u32 cur = (u32)(*read_idx_ptr % num_blocks);
+        u32 target = (cur + 3) % num_blocks;
+        while (next_blk != target) {
             float *dst = base + next_blk * 2 * AUDIO_BLOCK_SAMPLES;
             mix(NULL, (uint8_t *)dst, AUDIO_BLOCK_SAMPLES * 8);
-            next_blk = (next_blk + 1) % AUDIO_BLOCK_8;
+            next_blk = (next_blk + 1) % num_blocks;
         }
     }
 }
@@ -508,8 +528,10 @@ WINAPI(DirectSoundCreate8, "DSOUND#11", 3) {
         ds_obj = com_new(vt_ds, 8);
         listener_obj = com_new(vt_listener, 8);
 #ifdef __PS3__
+        init_mx();
         sys_ppu_thread_t athr;
-        sysThreadCreate(&athr, ps3_audio_thread, NULL, 900, 65536, 0, "sh4_audio");
+        s32 trc = sysThreadCreate(&athr, ps3_audio_thread, NULL, 900, 65536, 0, "sh4_audio");
+        if (trc != 0) rt_log("ps3 sh4_audio thread create failed: 0x%x", (unsigned)trc);
 #else
         SDL_InitSubSystem(SDL_INIT_AUDIO);
         SDL_AudioSpec want = {.freq = OUT_RATE, .format = AUDIO_F32SYS, .channels = 2, .samples = 1024, .callback = mix}, have;

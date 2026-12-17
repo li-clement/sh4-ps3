@@ -768,7 +768,11 @@ int main(int argc, char **argv) {
 
     host_crash_handlers(on_crash);
     arena_init();
+#ifndef __PS3__
+    /* PS3 上 g_flat_table 需占用约 13.7 MB 连续 C 堆，会耗尽预留给 load_exe 与 pl_mpeg 的内存余量；
+     * 未初始化平坦表时 recomp_lookup 会自动回退到二分查找（9850 项）。 */
     recomp_dispatch_init();
+#endif
     load_exe("sh4.exe");
     game_init();
     if (cover_from >= 0) cover = calloc((g_xbox_code_hi - g_xbox_code_lo) / 8 + 1, 1);

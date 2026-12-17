@@ -28,9 +28,23 @@ static int eof_reached;        /* 视频流是否已到末尾 */
 static double position;        /* 当前播放位置（秒） */
 static double duration_sec;    /* 估算或已知总时长（秒） */
 
+void ds_track_write(const float *lr, int frames);
+void ds_track_clear(void);
+void ds_track_pause(int on);
+
+#ifdef __PS3__
+#define DSHOW_OUT_RATE 48000
+#else
+#define DSHOW_OUT_RATE 44100
+#endif
+
 static plm_t *g_plm;
 static uint64_t g_start_ns;
 static int g_last_frame = -1;
+static int g_audio_ok;
+static int g_audio_eof;
+static double g_audio_time;
+static int32_t g_audio_vol;    /* IBasicAudio volume in hundredths of dB (-10000..0) */
 static uint8_t *g_conv_buf;    /* 非 640x480 视频缩放用的临时宿主机缓冲 */
 static size_t g_conv_cap;
 
@@ -330,18 +344,60 @@ static void deliver_frame(plm_frame_t *frame) {
         rt_log("dshow: deliver frame=%d dst=%08X", g_last_frame, dst_va);
 }
 
+static void pump_movie_audio(double elapsed) {
+    if (!g_audio_ok || g_audio_eof || !g_plm) return;
+    int sr = plm_get_samplerate(g_plm);
+    if (sr <= 0) return;
+    float gain = g_audio_vol <= -10000 ? 0.0f : powf(10.0f, (float)g_audio_vol / 2000.0f);
+    for (int iter = 0; iter < 8 && g_audio_time < elapsed + 0.30; iter++) {
+        plm_samples_t *s = plm_decode_audio(g_plm);
+        if (!s) { g_audio_eof = 1; break; }
+        g_audio_time = s->time + (double)s->count / (double)sr;
+        if (sr == DSHOW_OUT_RATE && gain == 1.0f) {
+            ds_track_write(s->interleaved, (int)s->count);
+        } else {
+            /* Linear resample from MPEG-1 audio rate (typically 44100 Hz) to mixer OUT_RATE (48000 Hz on PS3). */
+            int out_n = (int)((int64_t)s->count * DSHOW_OUT_RATE / sr);
+            if (out_n <= 0) continue;
+            if (out_n > 2048) out_n = 2048;
+            float tmp[2048 * 2];
+            double step = (double)sr / (double)DSHOW_OUT_RATE;
+            for (int i = 0; i < out_n; i++) {
+                double p = i * step;
+                unsigned int idx = (unsigned int)p;
+                float frac = (float)(p - idx);
+                unsigned int nxt = idx + 1 < s->count ? idx + 1 : s->count - 1;
+                float l = s->interleaved[idx * 2] * (1.0f - frac) + s->interleaved[nxt * 2] * frac;
+                float r = s->interleaved[idx * 2 + 1] * (1.0f - frac) + s->interleaved[nxt * 2 + 1] * frac;
+                tmp[i * 2] = l * gain;
+                tmp[i * 2 + 1] = r * gain;
+            }
+            ds_track_write(tmp, out_n);
+        }
+    }
+}
+
 static void step_movie(void) {
     if (state != 2 || !g_plm || eof_reached) return;
-    uint32_t vr = renderer_base();
-    if (vr && MEM32(vr + 0x178u) == 1) return;
     double elapsed = (double)(dshow_now_ns() - g_start_ns) / 1000000000.0;
     position = elapsed;
+    pump_movie_audio(elapsed);
+
+    /* 防止视频渲染线程未清标志导致永远无法触发 EC_COMPLETE */
+    if (duration_sec > 0.0 && elapsed >= duration_sec + 0.5) {
+        eof_reached = 1;
+        complete_pending = 1;
+        return;
+    }
 
     double fps = plm_get_framerate(g_plm);
     if (fps <= 1.0 || fps > 120.0) fps = 30.0;
 
     int target = (int)(elapsed * fps);
     if (target <= g_last_frame) return;
+
+    uint32_t vr = renderer_base();
+    if (vr && MEM32(vr + 0x178u) == 1 && target <= g_last_frame + 2) return;
 
     /* 每次调用最多解码 1 帧，防止卡顿时连续追帧阻塞主线程 */
     plm_frame_t *frame = plm_decode_video(g_plm);
@@ -360,6 +416,17 @@ METHOD(graph_AddFilter, 3) {
     if (f && MEM32(f) != vt_filter) {
         renderer_filter = f;
         rt_log("dshow: captured game renderer filter %08X", f);
+    }
+    return S_OK;
+}
+
+METHOD(graph_RemoveFilter, 2) {
+    uint32_t f = ARG(1);
+    if (f && f == renderer_filter) {
+        renderer_filter = 0;
+        renderer_in_pin = 0;
+        renderer_out_pin = 0;
+        renderer_mem_pin = 0;
     }
     return S_OK;
 }
@@ -401,27 +468,30 @@ METHOD(graph_AddSourceFilter, 4) {  /* (LPCWSTR file, LPCWSTR name, IBaseFilter 
     for (int i = 0; i < 259 && MEM16(ARG(1) + 2 * i); i++) file[i] = (char)MEM16(ARG(1) + 2 * i);
 
     if (g_plm) { plm_destroy(g_plm); g_plm = NULL; }
-    renderer_filter = 0;
-    renderer_in_pin = 0;
-    renderer_out_pin = 0;
-    renderer_mem_pin = 0;
+    ds_track_clear();
+    { uint32_t vr = renderer_base(); if (vr) MEM32_W(vr + 0x178u, 0); }
     position = 0.0;
     duration_sec = 0.0;
     eof_reached = 0;
     complete_pending = 0;
     g_last_frame = -1;
+    g_audio_ok = 0;
+    g_audio_eof = 0;
+    g_audio_time = 0.0;
 
     rt_path(file, resolved, sizeof resolved);
     FILE *fh = fopen(resolved, "rb");
     if (fh) {
         g_plm = plm_create_with_file(fh, 1);
         if (g_plm) {
-            plm_set_audio_enabled(g_plm, 0);
+            int sr = (plm_get_num_audio_streams(g_plm) > 0) ? plm_get_samplerate(g_plm) : 0;
+            g_audio_ok = (sr > 0);
+            plm_set_audio_enabled(g_plm, g_audio_ok);
             plm_set_loop(g_plm, 0);
             int w = plm_get_width(g_plm), h = plm_get_height(g_plm);
             double fps = plm_get_framerate(g_plm);
             duration_sec = plm_get_duration(g_plm);
-            rt_log("movie: %s -> %s (%dx%d @ %.2ffps, dur=%.1fs)", file, resolved, w, h, fps, duration_sec);
+            rt_log("movie: %s -> %s (%dx%d @ %.2ffps, audio=%dHz, dur=%.1fs)", file, resolved, w, h, fps, sr, duration_sec);
         } else {
             fclose(fh);
             rt_log("movie: failed to init pl_mpeg for %s", resolved);
@@ -443,7 +513,7 @@ METHOD(graph_RenderFile_dbg, 3) {
 static const ComEntry graph_vt[] = {
     {"IGraphBuilder::QueryInterface", g_QueryInterface}, {"IGraphBuilder::AddRef", u_AddRef},
     {"IGraphBuilder::Release", u_Release}, {"IGraphBuilder::AddFilter", graph_AddFilter},
-    {"IGraphBuilder::RemoveFilter", ok_2}, {"IGraphBuilder::EnumFilters", notimpl_2},
+    {"IGraphBuilder::RemoveFilter", graph_RemoveFilter}, {"IGraphBuilder::EnumFilters", notimpl_2},
     {"IGraphBuilder::FindFilterByName", notimpl_3}, {"IGraphBuilder::ConnectDirect", graph_ConnectDirect},
     {"IGraphBuilder::Reconnect", ok_2}, {"IGraphBuilder::Disconnect", ok_2},
     {"IGraphBuilder::SetDefaultSyncSource", ok_1}, {"IGraphBuilder::Connect", graph_Connect},
@@ -456,10 +526,15 @@ static const ComEntry graph_vt[] = {
 METHOD(control_Run, 1) {
     state = 2;
     eof_reached = 0;
+    g_audio_eof = 0;
+    g_audio_time = 0.0;
     complete_pending = g_plm ? 0 : 1;
     g_start_ns = dshow_now_ns();
     g_last_frame = -1;
     position = 0.0;
+    ds_track_clear();
+    ds_track_pause(0);
+    { uint32_t vr = renderer_base(); if (vr) MEM32_W(vr + 0x178u, 0); }
 
     /* 激活游戏自身的 CBaseVideoRenderer，使其处于 State_Running (IBaseFilter: Stop=4, Pause=5, Run=6) */
     if (renderer_filter) {
@@ -472,14 +547,18 @@ METHOD(control_Run, 1) {
 }
 METHOD(control_Pause, 1) {
     state = 1;
+    ds_track_pause(1);
     if (renderer_filter) call_filter_method(renderer_filter, 5, 0, 0, 0);
     return S_OK;
 }
 METHOD(control_Stop, 1) {
     state = 0;
     complete_pending = 0;
+    ds_track_clear();
+    ds_track_pause(0);
+    { uint32_t vr = renderer_base(); if (vr) MEM32_W(vr + 0x178u, 0); }
     if (renderer_filter) call_filter_method(renderer_filter, 4, 0, 0, 0);
-    if (g_plm) { plm_rewind(g_plm); g_last_frame = -1; eof_reached = 0; }
+    if (g_plm) { plm_rewind(g_plm); g_last_frame = -1; eof_reached = 0; g_audio_eof = 0; g_audio_time = 0.0; }
     return S_OK;
 }
 METHOD(control_GetState, 3) { MEM32_W(ARG(2), state); return S_OK; }
@@ -517,11 +596,13 @@ static const ComEntry event_vt[] = {
 };
 
 /* ---- IBasicAudio ---- */
+METHOD(audio_put_Volume, 2) { g_audio_vol = (int32_t)ARG(1); return S_OK; }
+METHOD(audio_get_Volume, 2) { MEM32_W(ARG(1), (uint32_t)g_audio_vol); return S_OK; }
 static const ComEntry audio_vt[] = {
     {"IBasicAudio::QueryInterface", g_QueryInterface}, {"IBasicAudio::AddRef", u_AddRef},
     {"IBasicAudio::Release", u_Release}, {"IBasicAudio::GetTypeInfoCount", notimpl_2},
     {"IBasicAudio::GetTypeInfo", notimpl_4}, {"IBasicAudio::GetIDsOfNames", NULL}, {"IBasicAudio::Invoke", NULL},
-    {"IBasicAudio::put_Volume", ok_2}, {"IBasicAudio::get_Volume", out_zero_2}, {"IBasicAudio::put_Balance", ok_2},
+    {"IBasicAudio::put_Volume", audio_put_Volume}, {"IBasicAudio::get_Volume", audio_get_Volume}, {"IBasicAudio::put_Balance", ok_2},
     {"IBasicAudio::get_Balance", out_zero_2},
 };
 
@@ -542,11 +623,14 @@ static double get_double(uint32_t va) {
 METHOD(position_get_Duration, 2) { put_double(ARG(1), duration_sec); return S_OK; }
 METHOD(position_put_CurrentPosition, 3) {
     position = get_double(g_esp + 8);
+    ds_track_clear();
     if (g_plm) {
         if (position <= 0.01) { plm_rewind(g_plm); g_last_frame = -1; }
         else plm_seek(g_plm, position, 0);
         g_start_ns = dshow_now_ns() - (uint64_t)(position * 1000000000.0);
         eof_reached = 0;
+        g_audio_eof = 0;
+        g_audio_time = position;
     }
     return S_OK;
 }
