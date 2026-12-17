@@ -525,9 +525,39 @@ static void oracle_record(void) {
     fprintf(oracle_calls, "%08X %08X %08X\n", target, g_eax, g_edx);
 }
 
+static void guest_bare_ret(void) { g_esp += 4; }
+static void guest_xor_eax_ret(void) { g_eax = 0; g_esp += 4; }
+
+/* Follow untranslated x86 jump thunks (jmp rel32 / jmp rel8) and trivial return stubs in .text. */
+static recomp_func_t recomp_lookup_thunk(uint32_t va) {
+    uint32_t cur = va;
+    for (int hop = 0; hop < 4 && cur >= g_xbox_code_lo && cur < g_xbox_code_hi; hop++) {
+        uint8_t op = MEM8(cur);
+        uint32_t tgt;
+        if (op == 0xE9 && cur + 5u <= g_xbox_code_hi) {
+            tgt = cur + 5u + MEM32(cur + 1u);
+        } else if (op == 0xEB && cur + 2u <= g_xbox_code_hi) {
+            tgt = cur + 2u + (uint32_t)(int32_t)(int8_t)MEM8(cur + 1u);
+        } else if (op == 0xC3) {
+            return guest_bare_ret;
+        } else if ((op == 0x33 || op == 0x31) && cur + 3u <= g_xbox_code_hi &&
+                   MEM8(cur + 1u) == 0xC0 && MEM8(cur + 2u) == 0xC3) {
+            return guest_xor_eax_ret;
+        } else {
+            return NULL;
+        }
+        recomp_func_t fn = recomp_lookup_manual(tgt);
+        if (!fn) fn = recomp_lookup(tgt);
+        if (fn) return fn;
+        cur = tgt;
+    }
+    return NULL;
+}
+
 recomp_func_t recomp_lookup_kernel(uint32_t va) {
+    if (va < HOSTFN_BASE) return recomp_lookup_thunk(va);
     uint32_t i = (va - HOSTFN_BASE) / HOSTFN_STRIDE;
-    if (va < HOSTFN_BASE || i >= n_hostfn) return NULL;
+    if (i >= n_hostfn) return NULL;
     if (!hostfn[i].fn) rt_fatal("unimplemented import %s", hostfn[i].name);
     if (rt_trace) trace_and_call(i);
     if (oracle_armed) { oracle_pending = hostfn[i].fn; return oracle_record; }
