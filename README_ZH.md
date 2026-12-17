@@ -1,0 +1,149 @@
+# Silent Hill 4: The Room — PS3 原生移植版（PSL1GHT）
+
+[English](README.md) | **中文**
+
+> **状态：在 RPCS3 中已能启动、进入游戏并持续稳定渲染；PS3 真机（CFW）尚未验证。本仓库不包含任何游戏本体文件。**
+
+![Silent Hill 4: The Room 在 RPCS3 上的标题画面](docs/screenshot_title.png)
+
+---
+
+## 这是什么
+
+本项目将 GOG 版 PC《Silent Hill 4: The Room》的 `SILENT HILL 4.exe`（32 位 x86）通过 [xboxrecomp](third_party/xboxrecomp) 静态重编译为 C 代码，再使用 **PSL1GHT** 交叉编译为运行在 PS3 Cell PPU 上的原生程序。
+
+它**不是模拟器**：游戏自身的 x86 机器码被逐函数静态翻译为 C 函数，而游戏依赖的 Windows API 与组件（Direct3D 8、DirectSound、DirectInput、kernel32、user32、DirectShow）由 [src/](src) 下的原生实现接管——分别映射到 PS3 的 **RSX / `libgcm`**（图形）、**`libaudio`**（音频）和 **`io/pad`**（手柄输入与震动）。
+
+运行时架构基于 cutarev 的 [sh2-nx](https://github.com/cutarev/sh2-nx) / [sh3-nx](https://github.com/cutarev/sh3-nx)（Nintendo Switch）移植并重构为 PS3 目标：
+- [src/runtime/host_ps3.c](src/runtime/host_ps3.c)：PPU 线程管理与 32 位访客内存分段映射
+- [src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c)：Direct3D 8 → RSX（`libgcm`）渲染后端
+- [Makefile.ps3](Makefile.ps3)：PS3 构建入口（含 NV40 着色器编译与 `make_self` 打包）
+
+---
+
+## 最新进展
+
+- **RPCS3 稳定运行**：可从启动一路推进并持续渲染（TTY 日志帧计数稳定增长），默认 `1280x720` 分辨率与 `hor+` 宽屏修复均已生效。
+- **RSX 着色器与亮度修复**：
+  - 新增 `MODULATE2X`（[shaders/sh4_fp2x.fpa](shaders/sh4_fp2x.fpa)）与 `MODULATE4X`（[shaders/sh4_fp4x.fpa](shaders/sh4_fp4x.fpa)）片段着色器，完整匹配游戏内光照与贴图倍率混合。
+  - 实现 `IDirect3DDevice8::SetGammaRamp` 联动 `dev_Present` 的零拷贝硬件乘法混合亮度调节（`GCM_DST_COLOR + GCM_ONE`），保留纯黑像素同时支持游戏内 Gamma 调整。
+  - 优化 RSX 命令缓冲回绕策略（在 `dev_Present` 处于 448 KB 安全回绕），解决 `librsx` 分段回调失步引起的翻页超时与黑屏问题。
+- **音频与输入**：`libaudio` 48 kHz 立体声输出与 `io/pad` 端口 0 手柄输入（含震动）已接通。
+- **真机状态**：尚未在 PS3 实机验证。产物为 PSL1GHT `make_self` 生成的 SELF，需要 CFW（自制系统）运行。
+- **过场动画**：`movie/*.pac` 中的 MPEG-1 视频通过 DirectShow 垫片跳过（直接返回 `EC_COMPLETE`），暂不播放。
+- **调试提示**：PS3 环境无崩溃 backtrace，排查问题请查看 `TTY.log` / stderr 输出。
+
+---
+
+## 构建指南
+
+仓库不包含自动生成的重编译源码（`src/recomp/gen/`），因此需要先从原版 exe 生成 C 代码，再编译 PS3 目标：
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install capstone
+cp "/path/to/Silent Hill 4/SILENT HILL 4.exe" game/sh4.exe
+ROOT=$PWD sh tools/regen.sh    # exe -> src/recomp/gen，约 6 分钟
+make -f Makefile.ps3           # 约 10 分钟 -> 生成 sh4-ps3.elf 和 sh4-ps3.self
+```
+
+### 构建说明
+
+- **重编译管线（[tools/regen.sh](tools/regen.sh)）**：基于 xboxrecomp 执行 PE 对齐 → 宽屏常量修补 → PE 转 XBE → 反汇编 → ABI 分析 → 逐函数重编译。[src/game/sh4.c](src/game/sh4.c) 中手写替换的函数通过 `--exclude-manual` 排除（原函数在需要时以 `sub_XXXX_gen` 保留）。
+- **工具链要求**：需要 `ps3toolchain` + `PSL1GHT`（默认路径 `~/ps3dev`，可通过 `make -f Makefile.ps3 PS3DEV=/path/to/ps3dev` 覆盖），依赖 `ppu-gcc`、`ppu-as`、`cgcomp`、`bin2s`、`sprxlinker`、`make_self`。
+- **着色器编译**：[shaders/sh4_vp.vpa](shaders/sh4_vp.vpa)、[shaders/sh4_fp.fpa](shaders/sh4_fp.fpa)、[shaders/sh4_fp2x.fpa](shaders/sh4_fp2x.fpa)、[shaders/sh4_fp4x.fpa](shaders/sh4_fp4x.fpa) 经 `cgcomp` 编译为 RSX NV40 微码，再由 `bin2s` 转为汇编链入 ELF。
+- **桌面调试构建**：仓库中保留的 [CMakeLists.txt](CMakeLists.txt)（SDL2 + OpenGL）仅用于在 PC 上调试访客逻辑；PS3 目标请始终使用 `Makefile.ps3`。
+
+---
+
+## 运行方式
+
+### 1. 准备游戏目录
+
+程序启动时会优先检查可执行文件所在目录（例如 `/app_home`）是否存在 `sh4.exe`；若不存在，则回退到内置路径 `/dev_hdd0/game/SH4PS3001/USRDIR`。找到后会 `chdir` 到该目录，后续资源读取、存档与日志均以此为基准。
+
+将 `sh4-ps3.self` 与以下游戏文件放在同一目录下即可：
+
+```text
+sh4.exe          GOG 安装目录中的 "SILENT HILL 4.exe"（重命名为 sh4.exe）
+input.ini
+sh4_caps.dat
+data/            约 1.2 GB
+demo/            约 1.7 GB
+sound/           约 35 MB
+movie/           可选，约 620 MB（当前版本会跳过播放）
+save/            空目录（用于存放存档）
+sh4.ini          可选配置文件
+```
+
+### 2. 在 RPCS3 中启动与无界面测试
+
+[tools/rpcs3_run.sh](tools/rpcs3_run.sh) 是用于在 macOS 上进行无界面自动化验证的脚本：清空 TTY 日志并启动 `sh4-ps3.self`，等待日志命中指定关键字（默认 `frame=150`）、进程退出或超时后打印 TTY 尾部；传入 `SHOT=/tmp/x.png` 可在退出前自动截图。
+
+```sh
+SHOT=/tmp/shot.png tools/rpcs3_run.sh dev_Present 300
+```
+
+### 3. `sh4.ini` 配置项
+
+```ini
+resolution=1280x720
+trace=0
+```
+
+- `resolution`：默认 `1280x720`，支持范围 `320x240` 至 `1920x1440`。同时控制显示输出模式、渲染分辨率与宽屏比例计算。
+- `trace`：设为 `1` 时逐条记录 Win32/D3D8 桥接调用（会显著拖慢帧率，仅用于定位特定 API 问题）。
+- 日志输出统一走 `stderr`（RPCS3 下对应 `TTY.log`，真机对应 TTY）。原 Switch/Linux 版的 `log=` 与 `cores=` 配置项在 PS3 上不生效。
+
+---
+
+## 宽屏适配（Widescreen Fix）
+
+移植自 ThirteenAG 的 [SilentHill4.WidescreenFix](https://github.com/ThirteenAG/WidescreenFixesPack)：
+- 游戏始终按照 `sh4.ini` 中的 `resolution=` 渲染，忽略游戏内置菜单的 Resolution 选项。
+- 宽高比大于 `4:3` 时自动启用相机横向扩展（`hor+`），菜单、文字与 HUD 保持居中 `4:3` 区域，全屏淡入淡出与后期滤镜铺满整屏，并剔除为 `4:3` 设计的过场黑边与部分屏幕空间残留特效。
+- 大部分逻辑在 [src/game/sh4.c](src/game/sh4.c) 中依据调用返回地址区分，少数函数内的立即数由 [tools/patch_exe.py](tools/patch_exe.py) 修补。
+- 当设置为 `resolution=640x480` 或其他 `4:3` 分辨率时，所有参数回退为原版 `4:3` 行为。
+
+---
+
+## PS3 底层架构实现
+
+- **访客内存映射**：将 32 位 Xbox/x86 地址空间按 1 MB 分段映射到 PS3 内存，代码镜像区固定 16 MB，堆区自适应分配（138–184 MB，RPCS3 下为 160 MB），跨段 `memcpy` 不会踩坏宿主堆。
+- **RSX 渲染管线**：D3D8 COM 接口翻译为 `libgcm` 命令，原生上传 DXT1/DXT3/DXT5 压缩纹理及非压缩纹理，双帧缓冲轮换呈现。顶点位置依据 `vs_1_1` 常量（3D MVP 或 2D 缩放偏移）在 CPU 端完成变换后送入固定顶点着色器 `sh4_vp.vpa`，片段阶段根据 `D3DTSS_COLOROP` 在 `sh4_fp` / `sh4_fp2x` / `sh4_fp4x` 间切换。
+- **多线程调度**：每个访客线程 1:1 映射到 PPU 线程，通过互斥量 + 条件变量实现 Win32 `SuspendThread` / `ResumeThread`（Cell 只有一个物理 PPU 核心，不做绑核）。
+
+---
+
+## 与 `sh3-nx` 的主要差异
+
+- **新增 PS3 专属后端**：[src/runtime/host_ps3.c](src/runtime/host_ps3.c)、[src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c)、[src/win32/dsound.c](src/win32/dsound.c)（`libaudio`）、[src/win32/dinput.c](src/win32/dinput.c)（`io/pad`）、[shaders/](shaders)、[Makefile.ps3](Makefile.ps3)、[tools/rpcs3_run.sh](tools/rpcs3_run.sh)。
+- **PE 节对齐（[tools/realign_pe.py](tools/realign_pe.py)）**：GOG 原版 exe 为 `0x200` 文件对齐，重编译管线要求节的文件偏移等于 RVA。
+- **CRT 函数替换（[src/game/sh4.c](src/game/sh4.c)）**：将静态链接 CRT 中的两处 `memcpy`（`0x57FE90`、`0x576BC0`）替换为手写安全实现。
+- **新增 Win32 导入垫片**：补齐 SH4 用到但 SH3 未用到的 API，包括 `GetVersion`、`RtlUnwind`、`MsgWaitForMultipleObjects`、`GetQueueStatus`、`PostThreadMessageA`、`GetDesktopWindow`、`DestroyWindow`、`UnregisterClassA`、`GetWindowPlacement`、`GetClientRect`、`RegSetValueExA`、`RegDeleteValueA`、`ImmAssociateContextEx`。
+- **注册表与可选 DLL**：`SOFTWARE\Konami\SILENT HILL 4\1.00.000` 可正常打开并返回空值，由游戏使用默认配置；`CheckSpec.dll` 与 `drc.dll` 故意不桥接，游戏通过 `LoadLibraryA` 拿到 `NULL` 后自动跳过。
+- **DirectShow 跳过（[src/win32/dshow.c](src/win32/dshow.c)）**：Filter Graph 接受 pin 连接并在 `Run` 后立即发送 `EC_COMPLETE`，使过场动画跳过而不触发错误。
+- **CPU 指令集回退**：exe 中包含 D3DX 的 3DNow! 与 SSE2 路径（重编译阶段保留为 TODO stub），运行时向游戏报告无此扩展，使其自动走常规 x87 路径。
+
+---
+
+## 已知限制
+
+- 过场动画（`.pac` MPEG-1）暂不播放。
+- D3D8 仅覆盖本作实际使用的子集：一套固定顶点/片段着色器组合（含 1x/2x/4x 调制），未实现硬件模板缓冲、自定义裁剪面与复杂多重纹理混合。
+- 尚未在 PS3 实机验证，实机上的访客堆上限与 RSX 显存分配可能需要进一步微调。
+- 崩溃时无调用栈（backtrace），需依赖 TTY 日志排查。
+
+---
+
+## 仓库内容说明
+
+游戏本体、GOG 安装目录、自动生成的 `src/recomp/gen/` 以及编译产物（`.elf` / `.self`）均已通过 [.gitignore](.gitignore) 排除，不会提交到仓库。请自备正版 GOG《Silent Hill 4: The Room》并按上述步骤本地构建。
+
+---
+
+## 致谢
+
+- **cutarev**：[sh2-nx](https://github.com/cutarev/sh2-nx) / [sh3-nx](https://github.com/cutarev/sh3-nx) 运行时框架、工具链及 xboxrecomp 补丁。
+- **sp00nznet**：[xboxrecomp](third_party/xboxrecomp)（x86 → C 静态重编译器）。
+- **ThirteenAG**：[SilentHill4.WidescreenFix](https://github.com/ThirteenAG/WidescreenFixesPack) 宽屏补丁逻辑。
+- **PSL1GHT / ps3toolchain** 与 **RPCS3** 团队。
