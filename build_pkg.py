@@ -365,18 +365,34 @@ def build_pkg(
     else:
         print("  [轻量模式] 已跳过 data/ demo/ sound/ movie/，安装后请将资源上传至 /dev_hdd0/game/SH4PS3001/USRDIR/")
 
-    # 6. 打包并签名 .pkg
+    # 6. 打包并签名 .pkg（先写入临时文件，避免中途被误用）
     print(f"\n[4/4] 正在生成 PS3 安装包：{out_pkg.name} ...")
     out_pkg.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pkg = out_pkg.with_suffix(".pkg.tmp")
+    if tmp_pkg.exists():
+        tmp_pkg.unlink()
     if out_pkg.exists():
         out_pkg.unlink()
-    run_cmd([str(pkg_bin), f"--contentid={CONTENT_ID}", str(stage), str(out_pkg)])
+    run_cmd([str(pkg_bin), f"--contentid={CONTENT_ID}", str(stage), str(tmp_pkg)])
+    finalized = False
     if finalize_bin:
-        run_cmd([str(finalize_bin), str(out_pkg)])
+        print(f"  > {finalize_bin} {tmp_pkg}")
+        res = subprocess.run([str(finalize_bin), str(tmp_pkg)], cwd=str(ROOT))
+        if res.returncode == 0:
+            finalized = True
+        else:
+            print(
+                f"  [警告] package_finalize 失败（退出码 {res.returncode}），"
+                "PSL1GHT 的 package_finalize 通常不支持 >2 GB 的 PKG。"
+            )
+            print("  [提示] 已保留完整的 Debug PKG（RPCS3 与支持 Debug PKG 的 CFW 可直接安装）；")
+            print("         若目标 PS3（如 HEN）要求 Retail PKG，请使用 --lite 生成轻量包后通过 FTP 上传游戏资源。")
 
+    tmp_pkg.replace(out_pkg)
     shutil.rmtree(stage, ignore_errors=True)
     size_mb = out_pkg.stat().st_size / (1024 * 1024)
-    print(f"\n[成功] PKG 已生成：{out_pkg}（{size_mb:.1f} MB）")
+    kind = "Retail" if finalized else "Debug"
+    print(f"\n[成功] {kind} PKG 已生成：{out_pkg}（{size_mb:.1f} MB）")
     if size_mb > 4095:
         print("  [提示] 文件超过 4 GB（FAT32 单文件上限），请通过 NTFS/exFAT、FTP 或拆分工具传至 PS3。")
 
