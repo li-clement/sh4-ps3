@@ -47,8 +47,8 @@ void rt_log(const char *fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
-#ifdef __SWITCH__
-    static FILE *log;  /* no console on the Switch: sh4.log in the game folder */
+#if defined(__SWITCH__) || defined(__PS3__)
+    static FILE *log;  /* 真机无控制台输出：在游戏目录写入 sh4.log 便于排查问题 */
     if (!log) log = fopen("sh4.log", "w");
     if (log) {
         va_start(ap, fmt);
