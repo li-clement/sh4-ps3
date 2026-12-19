@@ -318,7 +318,39 @@ static void rsx_init_once(void) {
 
 static Ps3Res *res_of(uint32_t obj);
 
+static void rsx_fifo_wrap_now(void) {
+    if (!gcm_ctx || !cmd_ring_begin) return;
+    if (gcm_ctx->current == cmd_ring_begin) {
+        gcm_ctx->begin = cmd_ring_begin;
+        gcm_ctx->end = (u32 *)((u8 *)cmd_ring_begin + 480 * 1024);
+        return;
+    }
+    static u32 fifo_ref = 0x2000;
+    static int wrap_log;
+    u32 used_kb = (u32)((u8 *)gcm_ctx->current - (u8 *)cmd_ring_begin) >> 10;
+    /* 临时放宽 end，防止 rsxFinish 写标签命令时触发 libgcm_sys 默认回调死锁 */
+    gcm_ctx->end = (u32 *)((u8 *)cmd_ring_begin + 504 * 1024);
+    rsxFinish(gcm_ctx, fifo_ref++);
+    *gcm_ctx->current = 0x20000000u | (cmd_ring_off & 0x1FFFFFFCu);
+    __asm__ volatile("sync" ::: "memory");
+    gcm_ctx->begin = cmd_ring_begin;
+    gcm_ctx->current = cmd_ring_begin;
+    gcm_ctx->end = (u32 *)((u8 *)cmd_ring_begin + 480 * 1024);
+    gcmGetControlRegister()->put = cmd_ring_off;
+    if (wrap_log < 10) {
+        rt_log("RSX FIFO wrap[%d] at f=%d used=%uKB", wrap_log++, rt_frame, used_kb);
+    }
+}
+
+static inline void rsx_fifo_ensure(u32 need_bytes) {
+    if (gcm_ctx && cmd_ring_begin &&
+        (u8 *)gcm_ctx->current + need_bytes >= (u8 *)cmd_ring_begin + 448 * 1024) {
+        rsx_fifo_wrap_now();
+    }
+}
+
 static void rsx_bind_targets(void) {
+    rsx_fifo_ensure(4 * 1024);
     Ps3Res *rt = dev ? res_of(dev->rt) : NULL;
     Ps3Res *rtp = (rt && rt->parent && rt->parent->vram) ? rt->parent : NULL;
     u32 c_off = rtp ? rtp->vram_off : disp_off[cur_fb];
@@ -447,9 +479,25 @@ static Ps3Res *new_res(int kind, uint32_t vtable) {
 extern void ps3_map_extra_segs(uint32_t seg_lo, uint32_t mb, uint8_t *base);
 static uint8_t *surf_vram_pool;
 static u32 surf_vram_size;
+#define VRAM_BLK_CAP 512
 typedef struct { u32 off, size; int used; } VramBlk;
-static VramBlk vram_blks[64];
+static VramBlk vram_blks[VRAM_BLK_CAP];
 static int vram_n_blks;
+
+static void vram_pool_ensure(void) {
+    if (surf_vram_pool) return;
+    /* 2 张 4096x4096 ImageSurface 共需 128 MB，从 136 MB 起自适应向 RSX 显存申请 */
+    for (u32 mb = 136; mb >= 64; mb -= 8) {
+        surf_vram_pool = (uint8_t *)rsxMemalign(1u << 20, mb << 20);
+        if (surf_vram_pool) { surf_vram_size = mb << 20; break; }
+    }
+    if (surf_vram_pool) {
+        ps3_map_extra_segs(0x200u, surf_vram_size >> 20, surf_vram_pool);
+        vram_blks[0] = (VramBlk){0, surf_vram_size, 0};
+        vram_n_blks = 1;
+        rt_log("RSX surface pool: %u MB mapped at 0x20000000", surf_vram_size >> 20);
+    }
+}
 
 static void vram_guest_free(uint32_t va) {
     if (!surf_vram_pool || va < 0x20000000u) return;
@@ -473,25 +521,14 @@ static void vram_guest_free(uint32_t va) {
 }
 
 static uint32_t vram_guest_alloc(uint32_t size) {
-    if (!surf_vram_pool) {
-        /* 2 张 4096x4096 ImageSurface 共需 128 MB，从 136 MB 起自适应向 RSX 显存申请 */
-        for (u32 mb = 136; mb >= 64; mb -= 8) {
-            surf_vram_pool = (uint8_t *)rsxMemalign(1u << 20, mb << 20);
-            if (surf_vram_pool) { surf_vram_size = mb << 20; break; }
-        }
-        if (surf_vram_pool) {
-            ps3_map_extra_segs(0x200u, surf_vram_size >> 20, surf_vram_pool);
-            vram_blks[0] = (VramBlk){0, surf_vram_size, 0};
-            vram_n_blks = 1;
-            rt_log("RSX surface pool: %u MB mapped at 0x20000000", surf_vram_size >> 20);
-        }
-    }
+    vram_pool_ensure();
     uint32_t need = (size + 4095u) & ~4095u;
+    if (!need) need = 4096u;
     if (surf_vram_pool) {
         for (int i = 0; i < vram_n_blks; i++) {
             if (!vram_blks[i].used && vram_blks[i].size >= need) {
                 u32 off = vram_blks[i].off;
-                if (vram_blks[i].size > need && vram_n_blks < 64) {
+                if (vram_blks[i].size > need && vram_n_blks < VRAM_BLK_CAP) {
                     memmove(&vram_blks[i + 2], &vram_blks[i + 1], (size_t)(vram_n_blks - i - 1) * sizeof(VramBlk));
                     vram_blks[i + 1] = (VramBlk){off + need, vram_blks[i].size - need, 0};
                     vram_blks[i].size = need;
@@ -503,6 +540,48 @@ static uint32_t vram_guest_alloc(uint32_t size) {
             }
         }
     }
+    return galloc(size);
+}
+
+/* 从 RSX 表面池高地址端反向分配，避免主存堆满时溢出的中小纹理/缓冲碎片化低端 64 MB 大块连续区 */
+static uint32_t vram_guest_alloc_high(uint32_t size) {
+    vram_pool_ensure();
+    uint32_t need = (size + 4095u) & ~4095u;
+    if (!need) need = 4096u;
+    if (surf_vram_pool) {
+        for (int i = vram_n_blks - 1; i >= 0; i--) {
+            if (!vram_blks[i].used && vram_blks[i].size >= need) {
+                u32 off;
+                if (vram_blks[i].size > need && vram_n_blks < VRAM_BLK_CAP) {
+                    u32 rem = vram_blks[i].size - need;
+                    off = vram_blks[i].off + rem;
+                    memmove(&vram_blks[i + 2], &vram_blks[i + 1], (size_t)(vram_n_blks - i - 1) * sizeof(VramBlk));
+                    vram_blks[i].size = rem;
+                    vram_blks[i + 1] = (VramBlk){off, need, 1};
+                    vram_n_blks++;
+                } else {
+                    off = vram_blks[i].off;
+                    vram_blks[i].used = 1;
+                }
+                memset(surf_vram_pool + off, 0, need);
+                static int ovf_log;
+                if (ovf_log < 10) {
+                    rt_log("RSX VRAM overflow alloc[%d]: size=%u -> %08X (blks=%d)",
+                           ovf_log++, size, 0x20000000u + off, vram_n_blks);
+                }
+                return 0x20000000u + off;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t d3d_guest_alloc(uint32_t size) {
+    if (size >= (4u << 20)) return vram_guest_alloc(size);
+    uint32_t va = galloc_try(size);
+    if (va) return va;
+    va = vram_guest_alloc_high(size);
+    if (va) return va;
     return galloc(size);
 }
 
@@ -548,8 +627,8 @@ static uint32_t res_surface(uint32_t w, uint32_t h, uint32_t fmt, int is_rt, int
     if (!is_rt && !is_depth) {
         const Ps3Fmt *fi = fmt_info(fmt);
         level_size(fi, w, h, &r->pitch, &r->size);
-        /* >= 4 MB 的大表面（如 4096x4096 = 64 MB）放入映射的 RSX 显存池，避免挤爆 160 MB 主存堆 */
-        r->mem = (r->size >= (4u << 20)) ? vram_guest_alloc(r->size) : galloc(r->size);
+        /* >= 4 MB 的大表面放入 RSX 显存池低端；中小表面优先 XDR 主存，满时自动溢出到 RSX 显存池高端 */
+        r->mem = d3d_guest_alloc(r->size);
     }
     return r->obj;
 }
@@ -566,7 +645,7 @@ static uint32_t res_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t us
     if (!(usage & 3)) {
         const Ps3Fmt *fi = fmt_info(fmt);
         level_size(fi, w, h, &r->pitch, &r->size);
-        r->mem = (r->size >= (4u << 20)) ? vram_guest_alloc(r->size) : galloc(r->size);
+        r->mem = d3d_guest_alloc(r->size);
         if (w == 640 && h == 480 && (fmt == FMT_X8R8G8B8 || fmt == FMT_A8R8G8B8)) {
             for (int i = 0; i < 8; i++) {
                 if (!video_texs[i]) { video_texs[i] = r; break; }
@@ -589,7 +668,7 @@ static uint32_t res_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t us
 static uint32_t res_buffer(int kind, uint32_t size, uint32_t usage, uint32_t fmt, uint32_t pool) {
     Ps3Res *r = new_res(kind, kind == RES_VB ? vt_vb : vt_ib);
     r->size = size; r->usage = usage; r->fmt = fmt; r->pool = pool;
-    r->mem = galloc(size);
+    r->mem = d3d_guest_alloc(size);
     return r->obj;
 }
 
@@ -1058,12 +1137,10 @@ typedef struct {
     float u, v, s, t;
 } Ps3Vtx;
 
-extern s32 rsxContextCallback(gcmContextData *context, u32 count);
-
 /* 直接写入 NV4097_SET_TRANSFORM_CONSTANT_LOAD (0x1EFC) FIFO 命令，绕过 librsx 中的 fctidz 截断 bug */
 static void rsx_set_vp_consts4f(gcmContextData *c, u32 start, u32 count4, const f32 *data) {
     u32 words = count4 * 6;
-    if (c->current + words > c->end) rsxContextCallback(c, words);
+    if (c->current + words > c->end) rsx_fifo_wrap_now();
     u32 *p = c->current;
     for (u32 i = 0; i < count4; i++) {
         const u32 *d = (const u32 *)(data + i * 4);
@@ -1609,6 +1686,9 @@ static void rsx_draw_common(uint32_t pt, uint32_t n_verts, uint32_t stream_va, u
     int use_hw_vs = (vs && vs->has_func && vs->hw_vp != NULL && vs->n_active_in > 0);
     u32 hw_stride = use_hw_vs ? (u32)(vs->n_active_in * 16) : (u32)sizeof(Ps3Vtx);
 
+    /* 提前确保单次绘制（含硬件 VP/常量上传）不会在帧中途撞上 480 KB FIFO 上限触发 cellGcmCallback 死锁 */
+    rsx_fifo_ensure(32 * 1024);
+
     /* 提前同时预留顶点与索引缓冲，避免写入索引时触发回绕覆盖刚写入的顶点数据 */
     u32 vbytes = ((u32)(shade_verts * hw_stride) + 15u) & ~15u;
     u32 ibytes = idx_va ? (((n_idx * (idx_32 ? 4u : 2u)) + 15u) & ~15u) : 0;
@@ -2152,6 +2232,7 @@ METHOD(dev_Present, 5) {
         frame_vs_insts = 0;
     }
     if (gamma_boost > 0.01f) {
+        rsx_fifo_ensure(16 * 1024);
         /* 零拷贝乘法亮度提亮：result = dst * (1 + gamma_boost)，纯黑像素保持为 0 */
         float b = gamma_boost > 1.0f ? 1.0f : gamma_boost;
         gcmSurface sf;
@@ -2249,21 +2330,13 @@ METHOD(dev_Present, 5) {
     /* 上一帧 flip 已完成，安全释放该帧期间标记延迟释放的显存 */
     drain_vram_free_slot(cur_fb ^ 1u);
     first_flip = 0;
+    rsx_fifo_ensure(16 * 1024);
     gcmResetFlipStatus();
     for (int r = 0; gcmSetFlip(gcm_ctx, cur_fb) != 0 && r < 500; r++) usleep(100);
     gcmSetWaitFlip(gcm_ctx);
     rsxFlushBuffer(gcm_ctx);
     /* 在触及 512 KB 命令缓冲区末尾前手动跳回最初的 cmd_ring_begin，规避 cellGcmCallback 尾端回绕死锁 */
-    if ((u8 *)gcm_ctx->current >= (u8 *)cmd_ring_begin + 448 * 1024) {
-        static u32 fifo_ref = 1;
-        rsxFinish(gcm_ctx, fifo_ref++);
-        *gcm_ctx->current = 0x20000000u | (cmd_ring_off & 0x1FFFFFFCu);
-        __asm__ volatile("sync" ::: "memory");
-        gcm_ctx->begin = cmd_ring_begin;
-        gcm_ctx->current = cmd_ring_begin;
-        gcm_ctx->end = (u32 *)((u8 *)cmd_ring_begin + 480 * 1024);
-        gcmGetControlRegister()->put = cmd_ring_off;
-    }
+    rsx_fifo_ensure(0);
     cur_fb ^= 1;
     /* 切换到已完成 flip 的另一半 scratch 缓冲，零 rsxFinish 停顿 */
     scratch_pos = 0;
@@ -2329,6 +2402,7 @@ METHOD(dev_BeginScene, 1) { return 0; }
 METHOD(dev_EndScene, 1) { return 0; }
 
 METHOD(dev_Clear, 7) {
+    rsx_fifo_ensure(8 * 1024);
     uint32_t count = ARG(1), prects = ARG(2), flags = ARG(3), color = ARG(4);
     float z = ARGF(5);
     static int clog;
@@ -2913,6 +2987,7 @@ static int surf_vram_info(Ps3Res *s, u32 *off, u32 *pitch, u32 *w, u32 *h, void 
 }
 
 METHOD(dev_CopyRects, 6) {
+    rsx_fifo_ensure(8 * 1024);
     Ps3Res *src = res_of(ARG(1)), *dst = res_of(ARG(4));
     uint32_t prects = ARG(2), crects = ARG(3), ppts = ARG(5);
     static int crlog;

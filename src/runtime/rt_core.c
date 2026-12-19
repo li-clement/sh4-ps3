@@ -125,6 +125,7 @@ static void on_crash(uintptr_t a) {
 #define GUEST_LOW_GUARD 0x10000u     /* null pointer reads fault */
 #ifdef __PS3__
 extern uint32_t g_ps3_heap_hi;
+extern uint32_t g_ps3_heap_split;
 #define HEAP_LO 0x10000000u
 #define HEAP_HI g_ps3_heap_hi  /* 动态探测到的 PS3 最大可用访客堆上限 */
 #else
@@ -207,6 +208,12 @@ static void release_block(uint32_t blk) {
             b = prv;
         }
     }
+    /* If this is the final physical block in the current segment, shrink heap_top directly. */
+    if (blk + sz == heap_top && !(g_ps3_heap_split && blk < g_ps3_heap_split && heap_top >= g_ps3_heap_split)) {
+        heap_top = blk;
+        last_blk_va = b->prev ? (blk - b->prev) : 0;
+        return;
+    }
     /* Update next block's prev pointer, or last_blk_va if this is the final physical block. */
     if (blk + sz < heap_top) {
         Ps3Blk *nxt = GPTR(blk + sz);
@@ -218,51 +225,107 @@ static void release_block(uint32_t blk) {
     free_list_head = blk;
 }
 
-uint32_t galloc(uint32_t size) {
-    uint32_t need = ((size + 15u) & ~15u) + (uint32_t)sizeof(Ps3Blk);
-    if (need < 32u) need = 32u;
-    pthread_mutex_lock(&heap_mx);
+static void ps3_drain_quarantine(void) {
+    while (q_count) {
+        uint32_t old = quarantine[q_head];
+        q_head = (q_head + 1) % QUARANTINE_SLOTS;
+        q_count--;
+        q_bytes -= BLK_SIZE((Ps3Blk *)GPTR(old));
+        release_block(old);
+    }
+}
 
+/* Best-fit scan on free_list_head to avoid splitting large contiguous holes for small allocations. */
+static uint32_t ps3_alloc_from_freelist(uint32_t need, uint32_t size) {
+    uint32_t best = 0, best_prev = 0, best_sz = 0xFFFFFFFFu;
     uint32_t prev = 0, cur = free_list_head;
     while (cur) {
         Ps3Blk *b = GPTR(cur);
         uint32_t bsz = BLK_SIZE(b);
-        if (bsz >= need) {
-            if (prev) FREE_NEXT(prev) = FREE_NEXT(cur);
-            else free_list_head = FREE_NEXT(cur);
-            if (bsz - need >= 32u) {
-                uint32_t rem_va = cur + need;
-                Ps3Blk *rem = GPTR(rem_va);
-                rem->size = bsz - need;
-                rem->prev = need;
-                rem->magic = 0;
-                rem->req = 0;
-                if (rem_va + (bsz - need) < heap_top) {
-                    ((Ps3Blk *)GPTR(rem_va + (bsz - need)))->prev = bsz - need;
-                } else {
-                    last_blk_va = rem_va;
-                }
-                FREE_NEXT(rem_va) = free_list_head;
-                free_list_head = rem_va;
-                b->size = need | BLK_USED;
-                heap_used_bytes += need;
-            } else {
-                b->size = bsz | BLK_USED;
-                heap_used_bytes += bsz;
-            }
-            b->magic = BLOCK_MAGIC;
-            b->req = size;
-            pthread_mutex_unlock(&heap_mx);
-            memset((uint8_t *)b + sizeof(Ps3Blk), 0, size);
-            return cur + (uint32_t)sizeof(Ps3Blk);
+        if (bsz >= need && bsz < best_sz) {
+            best = cur;
+            best_prev = prev;
+            best_sz = bsz;
+            if (bsz == need) break;
         }
         prev = cur;
         cur = FREE_NEXT(cur);
     }
+    if (!best) return 0;
+    if (best_prev) FREE_NEXT(best_prev) = FREE_NEXT(best);
+    else free_list_head = FREE_NEXT(best);
+    Ps3Blk *b = GPTR(best);
+    if (best_sz - need >= 32u) {
+        uint32_t rem_va = best + need;
+        uint32_t rem_sz = best_sz - need;
+        Ps3Blk *rem = GPTR(rem_va);
+        rem->size = rem_sz;
+        rem->prev = need;
+        rem->magic = 0;
+        rem->req = 0;
+        if (rem_va + rem_sz < heap_top) {
+            ((Ps3Blk *)GPTR(rem_va + rem_sz))->prev = rem_sz;
+        } else {
+            last_blk_va = rem_va;
+        }
+        FREE_NEXT(rem_va) = free_list_head;
+        free_list_head = rem_va;
+        b->size = need | BLK_USED;
+        heap_used_bytes += need;
+    } else {
+        b->size = best_sz | BLK_USED;
+        heap_used_bytes += best_sz;
+    }
+    b->magic = BLOCK_MAGIC;
+    b->req = size;
+    return best;
+}
+
+static uint32_t galloc_internal(uint32_t size, int fatal_on_oom) {
+    uint32_t need = ((size + 15u) & ~15u) + (uint32_t)sizeof(Ps3Blk);
+    if (need < 32u) need = 32u;
+    pthread_mutex_lock(&heap_mx);
+
+    uint32_t blk = ps3_alloc_from_freelist(need, size);
+    if (blk) {
+        pthread_mutex_unlock(&heap_mx);
+        memset((uint8_t *)GPTR(blk) + sizeof(Ps3Blk), 0, size);
+        return blk + (uint32_t)sizeof(Ps3Blk);
+    }
 
     if (size >= (256u << 10)) rt_log("galloc(%u): heap_top=%08X (used=%u MB)", size, heap_top, heap_used_bytes >> 20);
-    if ((uint64_t)heap_top + need > HEAP_HI) rt_fatal("guest heap exhausted (%u bytes, top=%08X, used=%u)", size, heap_top, heap_used_bytes);
-    uint32_t blk = heap_top;
+    if (g_ps3_heap_split && heap_top < g_ps3_heap_split && (uint64_t)heap_top + need > g_ps3_heap_split) {
+        uint32_t gap = g_ps3_heap_split - heap_top;
+        if (gap >= (uint32_t)sizeof(Ps3Blk)) {
+            Ps3Blk *pad = GPTR(heap_top);
+            pad->size = gap | BLK_USED;
+            pad->prev = last_blk_va ? BLK_SIZE((Ps3Blk *)GPTR(last_blk_va)) : 0;
+            pad->magic = 0;
+            pad->req = 0;
+        }
+        heap_top = g_ps3_heap_split;
+        last_blk_va = 0;
+    }
+    if ((uint64_t)heap_top + need > HEAP_HI) {
+        /* Drain quarantine and retry free list / top shrink before failing. */
+        if (q_count) {
+            ps3_drain_quarantine();
+            blk = ps3_alloc_from_freelist(need, size);
+            if (blk) {
+                pthread_mutex_unlock(&heap_mx);
+                memset((uint8_t *)GPTR(blk) + sizeof(Ps3Blk), 0, size);
+                return blk + (uint32_t)sizeof(Ps3Blk);
+            }
+        }
+    }
+    if ((uint64_t)heap_top + need > HEAP_HI) {
+        uint32_t top_snap = heap_top, used_snap = heap_used_bytes;
+        pthread_mutex_unlock(&heap_mx);
+        if (fatal_on_oom)
+            rt_fatal("guest heap exhausted (%u bytes, top=%08X, used=%u)", size, top_snap, used_snap);
+        return 0;
+    }
+    blk = heap_top;
     uint32_t prev_sz = 0;
     if (last_blk_va) prev_sz = BLK_SIZE((Ps3Blk *)GPTR(last_blk_va));
     heap_top += need;
@@ -283,6 +346,9 @@ uint32_t galloc(uint32_t size) {
     memset((uint8_t *)b + sizeof(Ps3Blk), 0, size);
     return blk + (uint32_t)sizeof(Ps3Blk);
 }
+
+uint32_t galloc(uint32_t size) { return galloc_internal(size, 1); }
+uint32_t galloc_try(uint32_t size) { return galloc_internal(size, 0); }
 
 static Ps3Blk *hdr(uint32_t va) {
     Ps3Blk *h = GPTR(va - (uint32_t)sizeof(Ps3Blk));
@@ -372,6 +438,8 @@ uint32_t galloc(uint32_t size) {
     memset(h + 1, 0, size);
     return blk + sizeof(BlockHdr);
 }
+
+uint32_t galloc_try(uint32_t size) { return galloc(size); }
 
 static BlockHdr *hdr(uint32_t va) {
     BlockHdr *h = GPTR(va - sizeof(BlockHdr));

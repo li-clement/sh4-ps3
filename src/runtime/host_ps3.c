@@ -100,15 +100,17 @@ void host_thread_signal(HostThread *t, int sig) { (void)t; (void)sig; }
  * 镜像区 (0x00400000..0x01400000, 16 MB) 与 堆区 (0x10000000..0x15000000, 80 MB) 各自连续分配，
  * 确保跨 1 MB 边界的 memcpy/memset 不会越界踩坏宿主机堆。 */
 uintptr_t g_ps3_seg_offset[4096];
-static uint8_t *img_arena, *vars_arena, *heap_arena;
+static uint8_t *img_arena, *vars_arena, *heap_arena, *heap_arena2;
+static uint32_t heap_arena2_mb;
 #define IMG_SEG_LO   0x004u
 #define IMG_SEG_HI   0x014u  /* 16 MB 镜像区（sh4.exe SizeOfImage=0x13E3000） */
 #define VARS_SEG     0x0ECu
 #define HEAP_SEG_LO  0x100u
 #define HEAP_SEG_MAX 0x1B8u  /* 最高尝试 184 MB 访客堆区 */
-#define HEAP_SEG_MIN 0x18Au  /* 最低保底 138 MB */
+#define HEAP_SEG_MIN 0x160u  /* 最低保底 96 MB（兼容预分配 64 MB C 堆的 PSL1GHT 工具链） */
 
 uint32_t g_ps3_heap_hi = HEAP_SEG_MIN << 20;
+uint32_t g_ps3_heap_split = 0;
 
 /* 将外部连续内存（如 RSX 显存池）映射到访客地址段 [seg_lo, seg_lo + mb)，供大尺寸表面使用 */
 void ps3_map_extra_segs(uint32_t seg_lo, uint32_t mb, uint8_t *base) {
@@ -134,12 +136,13 @@ void *host_arena_reserve(void) {
     sys_mem_addr_t heap_addr = 0;
     uint32_t seg_hi = HEAP_SEG_MAX;
     for (; seg_hi >= HEAP_SEG_MIN; seg_hi -= 2) {
-        if (sysMemoryAllocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0) {
-            /* 为后续 host_io(1 MB)、load_exe(3 MB) 与 C 堆（pl_mpeg 等）预留 12 MB 系统余量 */
-            if (seg_hi - 12 >= HEAP_SEG_MIN) {
-                sysMemoryFree(heap_addr);
-                seg_hi -= 12;
-                if (sysMemoryAllocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0)
+        if (sys_memory_allocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0) {
+            /* 内存充裕时为后续 host_io/load_exe/C 堆预留 12 MB；若工具链已预分配大块 C 堆导致系统余量紧张，仅保留 4 MB 给 PPU 线程栈 */
+            uint32_t reserve = (seg_hi >= 0x196u) ? 12u : 4u;
+            if (seg_hi - reserve >= HEAP_SEG_MIN) {
+                sys_memory_free(heap_addr);
+                seg_hi -= reserve;
+                if (sys_memory_allocate((seg_hi - HEAP_SEG_LO) << 20, SYS_MEMORY_PAGE_SIZE_1M, &heap_addr) == 0)
                     heap_arena = (uint8_t *)(uintptr_t)heap_addr;
             } else {
                 heap_arena = (uint8_t *)(uintptr_t)heap_addr;
@@ -149,11 +152,29 @@ void *host_arena_reserve(void) {
     }
     if (!img_arena || !vars_arena || !heap_arena)
         rt_fatal("out of PS3 RAM allocating guest arenas");
-    g_ps3_heap_hi = seg_hi << 20;
-    rt_log("PS3 guest heap: %u MB (%08X..%08X)", seg_hi - HEAP_SEG_LO, HEAP_SEG_LO << 20, g_ps3_heap_hi);
+
     map_range(IMG_SEG_LO, IMG_SEG_HI, img_arena);
     map_range(VARS_SEG, VARS_SEG + 1, vars_arena);
     map_range(HEAP_SEG_LO, seg_hi, heap_arena);
+
+    /* 若工具链预分配了大块 C 堆导致系统池偏小（<144 MB），从 C 堆空闲余量中再划出一段扩展访客堆（保留约 6 MB 给 libc/load_exe/pl_mpeg/host_io） */
+    if (seg_hi < 0x190u) {
+        for (uint32_t extra = 40u; extra >= 8u; extra -= 2u) {
+            uint8_t *p = (uint8_t *)memalign(1u << 20, extra << 20);
+            if (p) {
+                memset(p, 0, extra << 20);
+                heap_arena2 = p;
+                heap_arena2_mb = extra;
+                g_ps3_heap_split = seg_hi << 20;
+                map_range(seg_hi, seg_hi + extra, heap_arena2);
+                seg_hi += extra;
+                break;
+            }
+        }
+    }
+
+    g_ps3_heap_hi = seg_hi << 20;
+    rt_log("PS3 guest heap: %u MB (%08X..%08X, split=%08X)", seg_hi - HEAP_SEG_LO, HEAP_SEG_LO << 20, g_ps3_heap_hi, g_ps3_heap_split);
     return NULL;
 }
 
@@ -165,8 +186,11 @@ uint32_t ps3_host_to_gva(const void *p) {
     uintptr_t up = (uintptr_t)p;
     if (up >= (uintptr_t)img_arena && up < (uintptr_t)img_arena + ((IMG_SEG_HI - IMG_SEG_LO) << 20))
         return (IMG_SEG_LO << 20) + (uint32_t)(up - (uintptr_t)img_arena);
-    if (up >= (uintptr_t)heap_arena && up < (uintptr_t)heap_arena + (g_ps3_heap_hi - (HEAP_SEG_LO << 20)))
+    uint32_t heap1_end = g_ps3_heap_split ? g_ps3_heap_split : g_ps3_heap_hi;
+    if (up >= (uintptr_t)heap_arena && up < (uintptr_t)heap_arena + (heap1_end - (HEAP_SEG_LO << 20)))
         return (HEAP_SEG_LO << 20) + (uint32_t)(up - (uintptr_t)heap_arena);
+    if (heap_arena2 && up >= (uintptr_t)heap_arena2 && up < (uintptr_t)heap_arena2 + (heap_arena2_mb << 20))
+        return g_ps3_heap_split + (uint32_t)(up - (uintptr_t)heap_arena2);
     if (up >= (uintptr_t)vars_arena && up < (uintptr_t)vars_arena + (1u << 20))
         return (VARS_SEG << 20) + (uint32_t)(up - (uintptr_t)vars_arena);
     return 0;

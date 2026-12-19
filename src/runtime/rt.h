@@ -48,6 +48,7 @@ extern int rt_frame;                 /* frames presented so far */
 extern int rt_trace;                 /* SH4_TRACE=1: log every bridged call */
 extern char rt_game_dir[512];        /* folder with sh4.exe and data/ */
 uint32_t galloc(uint32_t size);      /* guest heap, 16-byte aligned, zeroed */
+uint32_t galloc_try(uint32_t size);  /* non-fatal galloc: returns 0 if guest heap is exhausted */
 void gfree(uint32_t va);
 uint32_t grealloc(uint32_t va, uint32_t size);
 uint32_t gsize(uint32_t va);

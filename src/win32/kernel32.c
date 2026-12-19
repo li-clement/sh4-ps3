@@ -916,9 +916,14 @@ static int find_fill(Obj *o, uint32_t fd) {
         struct stat st;
         snprintf(p, sizeof p, "%s/%s", o->dirpath, e->d_name);
         if (stat(rt_path(p, p, sizeof p), &st)) continue;  /* the size of what opening it reads (EE music) */
-        find_entry(fd, e->d_name, S_ISDIR(st.st_mode), (uint64_t)st.st_size, st.st_mtime);
+#ifdef _PSL1GHT_SYS_STAT_H
+        time_t mtime = st.st_mtim.tv_sec;
+#else
+        time_t mtime = st.st_mtime;
+#endif
+        find_entry(fd, e->d_name, S_ISDIR(st.st_mode), (uint64_t)st.st_size, mtime);
         if (has_save(o->dirpath)) rt_log("save: find %s [%s] -> %s%s %lld", o->dirpath, o->pattern, e->d_name, S_ISDIR(st.st_mode) ? "/" : "", (long long)st.st_size);
-        if (rt_trace) rt_log("  find %s [%s] -> %s%s %lld mtime %lld", o->dirpath, o->pattern, e->d_name, S_ISDIR(st.st_mode) ? "/" : "", (long long)st.st_size, (long long)st.st_mtime);
+        if (rt_trace) rt_log("  find %s [%s] -> %s%s %lld mtime %lld", o->dirpath, o->pattern, e->d_name, S_ISDIR(st.st_mode) ? "/" : "", (long long)st.st_size, (long long)mtime);
         return 1;
     }
     last_error = ERROR_NO_MORE_FILES;
