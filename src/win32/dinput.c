@@ -78,7 +78,7 @@ METHOD(dev_GetCapabilities, 2) {
     uint32_t c = ARG(1), kind = DEV_KIND(THIS);
     MEM32_W(c + 4, 1 | (kind == DEV_PAD ? 0x100 : 0));  /* DIDC_ATTACHED | DIDC_FORCEFEEDBACK */
     MEM32_W(c + 8, kind == DEV_PAD ? 0x10215 : 0x13);
-    MEM32_W(c + 12, kind == DEV_PAD ? 4 : 0);           /* axes */
+    MEM32_W(c + 12, kind == DEV_PAD ? 6 : 0);           /* axes */
     MEM32_W(c + 16, kind == DEV_PAD ? 12 : 256);        /* buttons */
     MEM32_W(c + 20, kind == DEV_PAD ? 1 : 0);           /* POVs */
     return 0;
@@ -88,7 +88,8 @@ METHOD(dev_GetCapabilities, 2) {
 typedef struct { uint32_t guid, ofs, type; const char *name; } PadObj;
 static const PadObj pad_objs[] = {
     {0xA36D02E0u, 0, 0x002, "X Axis"}, {0xA36D02E1u, 4, 0x102, "Y Axis"},
-    {0xA36D02E2u, 8, 0x202, "Z Axis"}, {0xA36D02E3u, 20, 0x502, "Z Rotation"},
+    {0xA36D02E2u, 8, 0x202, "Z Axis"}, {0xA36D02F4u, 12, 0x302, "X Rotation"},
+    {0xA36D02F5u, 16, 0x402, "Y Rotation"}, {0xA36D02E3u, 20, 0x502, "Z Rotation"},
     {0xA36D02F2u, 32, 0x010, "Hat Switch"},
     {0xA36D02F0u, 48, 0x004, "Button 0"}, {0xA36D02F0u, 49, 0x104, "Button 1"}, {0xA36D02F0u, 50, 0x204, "Button 2"},
     {0xA36D02F0u, 51, 0x304, "Button 3"}, {0xA36D02F0u, 52, 0x404, "Button 4"}, {0xA36D02F0u, 53, 0x504, "Button 5"},
@@ -365,7 +366,13 @@ static uint32_t axis(uint32_t dev, int v) {  /* -32768..32767 to the range the g
 }
 
 enum { OBJ_AXIS, OBJ_BUTTON, OBJ_POV };
-static const uint32_t axis_guid[4] = {0xA36D02E0u, 0xA36D02E1u, 0xA36D02E2u, 0xA36D02E3u};  /* X Y Z Rz */
+/* Map both (Z, Rz) and (Rx, Ry) to the right stick: SH4 reads DIJOYSTATE2.lRx (ofs 12) for right-stick X
+ * and DIJOYSTATE2.lRy (ofs 16) for right-stick Y. */
+static const struct { uint32_t guid; int axis; } axis_guid[6] = {
+    {0xA36D02E0u, 0}, {0xA36D02E1u, 1},  /* X, Y -> Left stick */
+    {0xA36D02E2u, 2}, {0xA36D02E3u, 3},  /* Z, Rz -> Right stick */
+    {0xA36D02F4u, 2}, {0xA36D02F5u, 3},  /* Rx, Ry -> Right stick (used by SH4) */
+};
 
 #ifdef __PS3__
 static int32_t pad_axis(int ok, uint32_t dev, int i) {
@@ -457,12 +464,12 @@ static void pad_state(uint32_t dev, uint32_t out, uint32_t size) {
     for (uint32_t i = 0; i < n; i++) {
         uint32_t o = objs + 16 * i, guid = MEM32(o) ? MEM32(MEM32(o)) : 0, ofs = MEM32(o + 4), type = MEM32(o + 8);
         int kind = -1, inst;
-        for (int a = 0; a < 4; a++) if (guid == axis_guid[a]) kind = OBJ_AXIS, inst = a;
+        for (int a = 0; a < 6; a++) if (guid == axis_guid[a].guid) kind = OBJ_AXIS, inst = axis_guid[a].axis;
         if (kind < 0) {
             if (guid == 0xA36D02F0u || (!guid && (type & 0xC))) kind = OBJ_BUTTON;
             else if (guid == 0xA36D02F2u || (!guid && (type & 0x10))) kind = OBJ_POV;
             else if (!guid && (type & 0x3)) kind = OBJ_AXIS;
-            else {  /* Rx, Ry, sliders: not on this pad, so at rest (zero would be full deflection) */
+            else {  /* sliders/other axes: not on this pad, so at rest (zero would be full deflection) */
                 if (ofs + 4 <= size && (type & 0x3)) MEM32_W(out + ofs, axis(dev, 0));
                 continue;
             }
