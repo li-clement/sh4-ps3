@@ -2,7 +2,7 @@
 
 [English](README.md) | **中文**
 
-> **状态：在 RPCS3 中已能启动、进入游戏并持续稳定渲染；PS3 真机（CFW）尚未验证。本仓库不包含任何游戏本体文件。**
+> **状态：已在 RPCS3 与 PS3 真机（CFW）验证通过——可正常启动、播放过场动画并持续稳定游玩。本仓库不包含任何游戏本体文件。**
 
 ![Silent Hill 4: The Room 在 RPCS3 上的标题画面](docs/screenshot_title.png)
 
@@ -33,7 +33,7 @@
   - 通过回收 C 堆空闲余量作为第二段连续访客堆，将 PS3 访客堆总上限提升至 **150 MB**（[src/runtime/host_ps3.c](src/runtime/host_ps3.c)），并配合哨兵保护、`best-fit` 分配、末尾块回缩与隔离区自动清理显著降低碎片（[src/runtime/rt_core.c](src/runtime/rt_core.c)）。
   - 为 D3D8 小型影子资源新增 128 MB RSX 显存池高端反向分配兜底（`vram_guest_alloc_high()`，`vram_blks` 上限扩至 512），主存紧张时自动溢出到显存。
 - **音频、输入与过场动画**：`libaudio` 48 kHz 立体声输出、`io/pad` 端口 0 手柄输入（含死区与震动），以及基于 `pl_mpeg` 的 `movie/*.pac` MPEG-1 视频与 MP2 音轨解码（[src/win32/dshow.c](src/win32/dshow.c)）均已接通。
-- **真机状态**：尚未在 PS3 实机验证。产物为 PSL1GHT `make_self` 生成的 SELF 或通过 [build_pkg.py](build_pkg.py) 打包的 NPDRM PKG，需要 CFW（自制系统）运行。
+- **真机状态**：已在 PS3 真机（CFW）与 RPCS3 均完成实测验证。产物为 PSL1GHT `make_self` 生成的 SELF 或通过 [build_pkg.py](build_pkg.py) 打包的 NPDRM PKG，需要 CFW（自制系统）运行。
 - **调试提示**：PS3 环境无崩溃 backtrace，排查问题请查看 `TTY.log` / stderr 输出。
 
 ---
@@ -148,7 +148,6 @@ trace=0
 
 ## 已知限制
 
-- **PS3 实机（CFW）尚未验证**：目前所有功能与性能均在 RPCS3 下测试；真机上的访客堆上限、C 堆余量与 RSX 显存分配可能仍需微调。
 - **D3D8 仅覆盖本作使用子集**：[src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) 已支持 210 个硬件下放的 `vs_1_1` 顶点程序、`ps_1_1` 常量 Alpha 覆盖、Swizzled 纹理与 Mipmap、立方体贴图上传及 1x/2x/4x 调制，但未实现硬件模板缓冲、自定义裁剪面与通用复杂多阶段纹理混合。
 - **崩溃时无调用栈（backtrace）**：需依赖 `TTY.log` / `RPCS3.log` 排查。
 

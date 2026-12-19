@@ -2,7 +2,7 @@
 
 **English** | [中文](README_ZH.md)
 
-> **Status: Boots and renders continuously in RPCS3; not yet verified on real PS3 (CFW) hardware. This repository contains no copyrighted game files.**
+> **Status: Verified on both RPCS3 and real PS3 (CFW) hardware—boots, plays cutscenes, and runs stably in-game. This repository contains no copyrighted game files.**
 
 ![Silent Hill 4: The Room title screen running in RPCS3](docs/screenshot_title.png)
 
@@ -33,7 +33,7 @@ The runtime started from cutarev's [sh2-nx](https://github.com/cutarev/sh2-nx) /
   - Expanded the PS3 guest heap up to **150 MB** by reclaiming idle C-heap slack into a second contiguous segment ([src/runtime/host_ps3.c](src/runtime/host_ps3.c)) with sentinel-guarded `best-fit` allocation, tail shrinking, and quarantine flushing ([src/runtime/rt_core.c](src/runtime/rt_core.c)).
   - Added high-end RSX VRAM fallback (`vram_guest_alloc_high()`, `vram_blks` expanded to 512) for small D3D8 shadow resources when XDR main memory is tight.
 - **Audio, Input & FMVs**: `libaudio` 48 kHz stereo output, `io/pad` port 0 (with deadzone & rumble), and `movie/*.pac` MPEG-1 + MP2 audio FMV playback (via `pl_mpeg` in [src/win32/dshow.c](src/win32/dshow.c)) are all working.
-- **Real Hardware**: Untested on physical PS3 hardware. Output is a PSL1GHT SELF (`make_self`) or NPDRM PKG ([build_pkg.py](build_pkg.py)), which requires CFW (custom firmware).
+- **Real Hardware**: Verified on physical PS3 (CFW) hardware as well as RPCS3. Output is a PSL1GHT SELF (`make_self`) or NPDRM PKG ([build_pkg.py](build_pkg.py)), which requires CFW (custom firmware).
 - **Debugging**: No crash backtrace is available on PS3; inspect `TTY.log` / stderr for diagnostics.
 
 ---
@@ -148,7 +148,6 @@ Ported from ThirteenAG's [SilentHill4.WidescreenFix](https://github.com/Thirteen
 
 ## Known Limitations
 
-- **Real PS3 hardware (CFW) untested**: All verification so far has been in RPCS3; guest heap size, C heap reserve, and RSX VRAM budgets may still require tuning on physical hardware.
 - **Partial D3D8 coverage**: [src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) implements the subset used by this title (including 210 hardware-offloaded `vs_1_1` vertex programs, `ps_1_1` constant alpha overlays, swizzled/mipped textures, cubemap uploads, and 1x/2x/4x modulation), but does not implement hardware stencil buffers, user clip planes, or arbitrary multi-stage blending.
 - **No crash backtrace**: Rely on `TTY.log` / `RPCS3.log` for diagnostics on PS3.
 
