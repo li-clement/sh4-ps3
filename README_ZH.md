@@ -23,11 +23,15 @@
 
 ## 最新进展
 
-- **RPCS3 稳定运行**：可从启动一路推进并持续渲染（TTY 日志帧计数稳定增长），默认 `1280x720` 分辨率与 `hor+` 宽屏修复均已生效。
-- **RSX 着色器与亮度修复**：
+- **RPCS3 稳定运行**：可从启动、过场视频到开门切图全流程稳定运行，默认 `1280x720` 分辨率与 `hor+` 宽屏修复均已生效（此前已知的卡死、FIFO 溢出死锁与内存耗尽闪退问题已全部修复）。
+- **RSX 硬件着色器、命令缓冲与亮度修复**：
+  - 通过 `tools/gen_ps3_vs.py` 将全部 210 个 `vs_1_1` 顶点着色器下放至 RSX 硬件顶点程序（NV40 微码）。
   - 新增 `MODULATE2X`（[shaders/sh4_fp2x.fpa](shaders/sh4_fp2x.fpa)）与 `MODULATE4X`（[shaders/sh4_fp4x.fpa](shaders/sh4_fp4x.fpa)）片段着色器，完整匹配游戏内光照与贴图倍率混合。
   - 实现 `IDirect3DDevice8::SetGammaRamp` 联动 `dev_Present` 的零拷贝硬件乘法混合亮度调节（`GCM_DST_COLOR + GCM_ONE`），保留纯黑像素同时支持游戏内 Gamma 调整。
-  - 优化 RSX 命令缓冲回绕策略（在 `dev_Present` 处于 448 KB 安全回绕），解决 `librsx` 分段回调失步引起的翻页超时与黑屏问题。
+  - 增加帧中 RSX 命令缓冲安全回绕（`rsx_fifo_wrap_now()` / `rsx_fifo_ensure()` 在 Draw、常量上传、Clear 与 `dev_Present` 处按 448 KB 阈值保护），彻底消除复杂切图首帧触发 `librsx` 默认回调引起的死锁。
+- **访客内存扩容与显存兜底**：
+  - 通过回收 C 堆空闲余量作为第二段连续访客堆，将 PS3 访客堆总上限提升至 **150 MB**（[src/runtime/host_ps3.c](src/runtime/host_ps3.c)），并配合哨兵保护、`best-fit` 分配、末尾块回缩与隔离区自动清理显著降低碎片（[src/runtime/rt_core.c](src/runtime/rt_core.c)）。
+  - 为 D3D8 小型影子资源新增 128 MB RSX 显存池高端反向分配兜底（`vram_guest_alloc_high()`，`vram_blks` 上限扩至 512），主存紧张时自动溢出到显存。
 - **音频、输入与过场动画**：`libaudio` 48 kHz 立体声输出、`io/pad` 端口 0 手柄输入（含死区与震动），以及基于 `pl_mpeg` 的 `movie/*.pac` MPEG-1 视频与 MP2 音轨解码（[src/win32/dshow.c](src/win32/dshow.c)）均已接通。
 - **真机状态**：尚未在 PS3 实机验证。产物为 PSL1GHT `make_self` 生成的 SELF 或通过 [build_pkg.py](build_pkg.py) 打包的 NPDRM PKG，需要 CFW（自制系统）运行。
 - **调试提示**：PS3 环境无崩溃 backtrace，排查问题请查看 `TTY.log` / stderr 输出。
@@ -145,8 +149,7 @@ trace=0
 ## 已知限制
 
 - **PS3 实机（CFW）尚未验证**：目前所有功能与性能均在 RPCS3 下测试；真机上的访客堆上限、C 堆余量与 RSX 显存分配可能仍需微调。
-- **D3D8 仅覆盖本作使用子集**：[src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) 已支持 `vs_1_1` SIMD 软解、`ps_1_1` 常量 Alpha 覆盖、Swizzled 纹理与 Mipmap、立方体贴图上传及 1x/2x/4x 调制，但未实现硬件模板缓冲、自定义裁剪面与通用复杂多阶段纹理混合。
-- **极端密集场景的 CPU 顶点着色开销**：由于 `vs_1_1` 顶点着色器目前在 PPU 端以 SIMD 方式软件求值（尚未完全下放至 RSX 硬件顶点程序），在单帧 300+ draw calls 的密集实时过场中仍可能出现掉帧。
+- **D3D8 仅覆盖本作使用子集**：[src/d3d8/d3d8_ps3.c](src/d3d8/d3d8_ps3.c) 已支持 210 个硬件下放的 `vs_1_1` 顶点程序、`ps_1_1` 常量 Alpha 覆盖、Swizzled 纹理与 Mipmap、立方体贴图上传及 1x/2x/4x 调制，但未实现硬件模板缓冲、自定义裁剪面与通用复杂多阶段纹理混合。
 - **崩溃时无调用栈（backtrace）**：需依赖 `TTY.log` / `RPCS3.log` 排查。
 
 ---
