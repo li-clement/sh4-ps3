@@ -49,7 +49,16 @@ void rt_log(const char *fmt, ...) {
     fputc('\n', stderr);
 #if defined(__SWITCH__) || defined(__PS3__)
     static FILE *log;  /* 真机无控制台输出：在游戏目录写入 sh4.log 便于排查问题 */
-    if (!log) log = fopen("sh4.log", "w");
+    static int log_tried;
+    if (!log_tried) {
+        log_tried = 1;
+#ifdef __PS3__
+        log = fopen("/dev_hdd0/game/SH4PS3001/USRDIR/sh4.log", "w");
+        if (!log) log = fopen("sh4.log", "w");
+#else
+        log = fopen("sh4.log", "w");
+#endif
+    }
     if (log) {
         va_start(ap, fmt);
         vfprintf(log, fmt, ap);

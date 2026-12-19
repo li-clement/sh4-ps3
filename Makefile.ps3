@@ -25,7 +25,7 @@ RT_SRCS  := src/runtime/rt_core.c src/runtime/host_ps3.c \
 
 GEN_OBJS := $(patsubst src/recomp/gen/%.c,$(BUILD)/gen_%.o,$(GEN_SRCS))
 RT_OBJS  := $(patsubst %.c,$(BUILD)/%.o,$(notdir $(RT_SRCS)))
-SHD_OBJS := $(BUILD)/sh4_vp_vpo.o $(BUILD)/sh4_fp_fpo.o $(BUILD)/sh4_fp2x_fpo.o $(BUILD)/sh4_fp4x_fpo.o
+SHD_OBJS := $(BUILD)/sh4_vp_vpo.o $(BUILD)/sh4_fp_fpo.o $(BUILD)/sh4_fp2x_fpo.o $(BUILD)/sh4_fp4x_fpo.o $(BUILD)/sh4_hw_vs.o
 
 vpath %.c src/runtime src/win32 src/d3d8 src/game
 
@@ -55,6 +55,12 @@ $(BUILD)/sh4_fp2x.fpo: shaders/sh4_fp2x.fpa | $(BUILD)
 
 $(BUILD)/sh4_fp4x.fpo: shaders/sh4_fp4x.fpa | $(BUILD)
 	$(CGCOMP) -f -a $< $@
+
+$(BUILD)/sh4_hw_vs.c: tools/gen_ps3_vs.py game/sh4.exe | $(BUILD)
+	python3 tools/gen_ps3_vs.py game/sh4.exe $(CGCOMP) $@
+
+$(BUILD)/sh4_hw_vs.o: $(BUILD)/sh4_hw_vs.c | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%_vpo.s: $(BUILD)/%.vpo
 	$(BIN2S) -a 32 $< > $@
